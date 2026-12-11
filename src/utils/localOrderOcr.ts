@@ -298,6 +298,76 @@ export function parseOcrOrderText(rawText: string): OcrOrderBlock[] {
   const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
   if (lines.length === 0) return [];
 
+  // Multi-client WinThor 210 ("210 - Emitir Pedido de Compra") block splitter
+  if (/empresa\s+\d+\s+.+?cnpj/i.test(rawText) || /210\s*[-–]\s*emitir\s+pedido\s+de\s+compra/i.test(rawText)) {
+    const blocks: OcrOrderBlock[] = [];
+    let currentBlock: OcrOrderBlock | null = null;
+    let activeOrderNumber = '';
+    let activeDate = '';
+    let inFornecedor = false;
+    let inFooter = false;
+
+    const winthorProdRegex = /^\s*(?:([A-Za-z0-9\-\.\/]{2,15})\s+)?(\d{8,14})\s+(\d{1,10})\s+(.*?)\s+(-?\d+(?:[.,]\d+)?)(?:\s+-?\d+(?:[.,]\d+)?){2,4}\s+([A-Za-z0-9\/\-]{1,12})\s+([A-Za-z]{1,6})\s+(\d+(?:[.,]\d+)?)\s+([\d\.,]+)\s+([\d\.,]+)\s+([\d\.,]+)\s*$/;
+
+    for (const line of lines) {
+      const ordMatch = line.match(/N[úu]mero\s*(?:do\s*)?Pedido\s*[:#]?\s*([0-9A-Za-z\-_]+)/i);
+      if (ordMatch) activeOrderNumber = ordMatch[1].trim();
+      const dtMatch = line.match(/Data\s*:\s*(\d{2}\/\d{2}\/\d{4})/i);
+      if (dtMatch) activeDate = dtMatch[1].trim();
+
+      const empMatch = line.match(/^Empresa\s+(\d+)\s+(.+?)(?:\s+CNPJ:\s*([\d\.\/\-]+))?$/i);
+      if (empMatch) {
+        inFornecedor = false;
+        inFooter = false;
+        const lojaNum = empMatch[1].trim();
+        const name = empMatch[2].replace(/\bCOMPRA\s+MERC\.?/gi, '').replace(/[\s\.\-–—]+$/, '').replace(/\s+/g, ' ').trim();
+        const cnpj = empMatch[3] ? normalizeCNPJDigits(fixOcrDigits(empMatch[3])) : '';
+        currentBlock = {
+          clientName: name || `Loja ${lojaNum}`,
+          tradeName: name || '',
+          cnpj,
+          orderNumber: activeOrderNumber,
+          headerInfo: {
+            fornecedor: 'NAZARIA DISTRIBUIDORA',
+            condPgto: '',
+            status: 'Pendente',
+            dataEntrega: activeDate,
+            cotacao: activeOrderNumber ? `Pedido #${activeOrderNumber}` : `Loja ${lojaNum}`,
+            observacao: ''
+          },
+          items: []
+        };
+        blocks.push(currentBlock);
+        continue;
+      }
+
+      if (/^Fornecedor\b/i.test(line)) { inFornecedor = true; continue; }
+      if (/^(?:C[óo]d\.?\s*F[áa]b\.?|Disp\.|GiroMes|Emb\s+Un\s+Pedida)/i.test(line)) { inFornecedor = false; continue; }
+      if (/^(?:PesoLiq|PesoBruto|Qtd\.?\s*Itens|Volumes|Cubagem|Observa[çc][õo]es|Assinatura)/i.test(line)) { inFooter = true; continue; }
+      if (inFornecedor || inFooter) continue;
+
+      const wm = line.match(winthorProdRegex);
+      if (wm && currentBlock) {
+        const ean = extractBarcodeFromToken(wm[2]);
+        const qty = Math.max(1, Math.round(parseFlexibleNumber(wm[8])));
+        const price = parseFlexibleNumber(wm[9]);
+        if (ean && !currentBlock.items.some(i => i.ean === ean)) {
+          currentBlock.items.push({
+            code: wm[3],
+            supplierCode: wm[1] || '',
+            ean,
+            quantity: qty,
+            description: wm[4].trim(),
+            price
+          });
+        }
+      }
+    }
+
+    const validBlocks = blocks.filter(b => b.items.length > 0);
+    if (validBlocks.length > 0) return validBlocks;
+  }
+
   let cnpj = '';
   const cnpjLineMatch = rawText.match(/CNPJ\s*[:\.]?\s*([0-9\.\/\-OoIl|]{11,22})/i);
   if (cnpjLineMatch) {

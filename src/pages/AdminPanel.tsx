@@ -1456,7 +1456,7 @@ export default function AdminPanel() {
                           onClick={async () => {
                             try {
                               const newTime = Date.now();
-                              const activeVersion = (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ? __APP_VERSION__ : '2.5.13';
+                              const activeVersion = (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ? __APP_VERSION__ : '2.5.14';
                               await setDoc(doc(db, 'system_settings', 'app_version'), {
                                 version: activeVersion,
                                 buildTime: newTime,

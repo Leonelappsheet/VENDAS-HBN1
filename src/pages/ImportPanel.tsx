@@ -800,19 +800,32 @@ export default function ImportPanel() {
               if (dtMatch) pageDtEmissao = dtMatch[1].trim();
 
               const dtEntregaMatch = pageText.match(/Dt\.\s*Entrega:\s*([0-9\/]+)/i);
-              const pageDtEntrega = dtEntregaMatch ? dtEntregaMatch[1].trim() : '';
+              let pageDtEntrega = dtEntregaMatch ? dtEntregaMatch[1].trim() : '';
+              if (!pageDtEntrega) {
+                const tripleDateMatch = pageText.match(/(\d{2}\/\d{2}\/\d{4})\s+(\d{2}\/\d{2}\/\d{4})\s+(\d{2}\/\d{2}\/\d{4})/);
+                if (tripleDateMatch) pageDtEntrega = tripleDateMatch[3].trim();
+              }
 
               const obsMatch = pageText.match(/Observa[çc][ãa]o\s*:\s*([^\n\r]+)/i);
               const pageObservacao = obsMatch ? obsMatch[1].trim() : '';
 
-              const formaPgtoMatch = pageText.match(/Forma\s*(?:de\s*)?pagamento:\s*([^\s\n]+)/i);
+              const formaPgtoMatch = pageText.match(/(?:Forma\s*(?:de\s*)?pagamento|Condi[çc][õo]es\s*(?:de\s*)?Pagamento)\s*:\s*([^\n\r]+)/i);
               const pageCondPgto = formaPgtoMatch ? formaPgtoMatch[1].trim() : '';
 
-              const fornMatch = pageText.match(/Fornecedor\s*:\s*(?:\d+\s+)?(.*?)(?=\s*(?:Numero|Dt\.|\n|$))/i);
+              const fornMatch = pageText.match(/Fornecedor\s*:\s*(?:\d+\s+)?(.*?)(?=\s*(?:Numero|Dt\.|\n|$))/i)
+                || pageText.match(/Fornecedor\s+(.+?)(?=\s+C[óo]digo\b|\s+Telefone|\n|$)/i);
               if (fornMatch && fornMatch[1].trim()) pageFornecedor = fornMatch[1].trim();
 
-              const isPedidoCompraComercializacao = pageText.toLowerCase().includes("compra mercadoria para comercializacao") || 
-                                                   (pageText.toLowerCase().includes("pedido de compra") && pageText.toLowerCase().includes("insc. federal (cnpj)"));
+              const isWinthor210 = /210\s*[-–]\s*emitir\s+pedido\s+de\s+compra/i.test(pageText) ||
+                                  (/compra\s+merc\./i.test(pageText) && /empresa\s+\d+/i.test(pageText) && (/qt\.?\s*pedida/i.test(pageText) || /pedida\s+pr\.?\s*l[íi]quido/i.test(pageText)));
+
+              const isPedidoCompraComercializacao = !isWinthor210 && (
+                pageText.toLowerCase().includes("compra mercadoria para comercializacao") || 
+                (pageText.toLowerCase().includes("pedido de compra") && pageText.toLowerCase().includes("insc. federal (cnpj)"))
+              );
+              
+              let insideWinthorFornecedor = false;
+              let insideWinthorFooter = false;
               
               for (let lineIdx = 0; lineIdx < pageLines.length; lineIdx++) {
                 const line = pageLines[lineIdx];
@@ -840,6 +853,89 @@ export default function ImportPanel() {
 
                 const lineFornMatch = trimmedLine.match(/Fornecedor\s*:\s*(?:\d+\s+)?(.*?)(?:Numero|$)/i);
                 if (lineFornMatch && lineFornMatch[1].trim() && !pageFornecedor) pageFornecedor = lineFornMatch[1].trim();
+
+                // A.0.00 WinThor 210 ("210 - Emitir Pedido de Compra") multi-client Empresa header
+                // e.g. "Empresa   0 TOUREIRO ATACAREJO LTDA    COMPRA MERC. CNPJ:   47079903000173"
+                const winthorEmpresaMatch = trimmedLine.match(/^Empresa\s+(\d+)\s+(.+?)(?:\s+CNPJ:\s*([\d\.\/\-]+))?$/i);
+                if (winthorEmpresaMatch) {
+                  insideWinthorFornecedor = false;
+                  insideWinthorFooter = false;
+                  const lojaNum = winthorEmpresaMatch[1].trim();
+                  let rawName = winthorEmpresaMatch[2]
+                    .replace(/\bCOMPRA\s+MERC\.?/gi, '')
+                    .replace(/\bBONIFICA[ÇC][ÃA]O\.?/gi, '')
+                    .replace(/\bTRANSFER[ÊE]NCIA\.?/gi, '')
+                    .replace(/[\s\.\-–—]+$/, '')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                  let rawCnpj = winthorEmpresaMatch[3] || '';
+                  if (!rawCnpj) {
+                    // Check next few buyer lines before Fornecedor for CNPJ
+                    for (let j = 1; j <= 3 && lineIdx + j < pageLines.length; j++) {
+                      const nextL = pageLines[lineIdx + j];
+                      if (/^Fornecedor\b/i.test(nextL.trim())) break;
+                      const cnpjNear = nextL.match(/CNPJ\s*[:\.]?\s*([\d\.\/\-]{11,18})/i);
+                      if (cnpjNear) {
+                        rawCnpj = cnpjNear[1];
+                        break;
+                      }
+                    }
+                  }
+                  const cnpj = normalizeCNPJDigits(rawCnpj);
+                  const existingClientObj = importResults.find(r => {
+                    const rCnpj = normalizeCNPJDigits(r.cnpj || '');
+                    if (cnpj && rCnpj !== cnpj) return false;
+                    if (!cnpj && r.clientName !== rawName) return false;
+                    if (pageNumeroPedido && r.orderNumber) return r.orderNumber === pageNumeroPedido;
+                    if (lojaNum && r.filial && lojaNum !== r.filial) return false;
+                    return r.orderNumber === pageNumeroPedido;
+                  });
+
+                  if (existingClientObj) {
+                    currentClientObj = existingClientObj;
+                  } else {
+                    const matchedClient = findBestMatchingClient(cnpj, rawName, allClients);
+                    const displayFallback = rawName ? `${rawName} (Loja ${lojaNum})` : `Cliente Loja ${lojaNum}`;
+                    currentClientObj = {
+                      orderNumber: pageNumeroPedido || undefined,
+                      numeroPedido: pageNumeroPedido || undefined,
+                      clientName: matchedClient?.name || displayFallback,
+                      tradeName: rawName || undefined,
+                      cnpj: cnpj || (matchedClient?.cnpj ? normalizeCNPJDigits(matchedClient.cnpj) : ''),
+                      filial: lojaNum,
+                      client: matchedClient || null,
+                      items: [],
+                      headerInfo: {
+                        fornecedor: pageFornecedor || 'NAZARIA DISTRIBUIDORA',
+                        condPgto: pageCondPgto || '',
+                        status: 'Pendente',
+                        dataEntrega: pageDtEntrega || pageDtEmissao || '',
+                        cotacao: pageNumeroPedido ? `Pedido #${pageNumeroPedido}` : `Loja ${lojaNum}`
+                      }
+                    };
+                    importResults.push(currentClientObj);
+                  }
+                  unmatchedBuffer = [];
+                  continue;
+                }
+
+                if (isWinthor210) {
+                  if (/^Fornecedor\b/i.test(trimmedLine)) {
+                    insideWinthorFornecedor = true;
+                    continue;
+                  }
+                  if (/^(?:C[óo]d\.?\s*F[áa]b\.?|Disp\.|GiroMes|Emb\s+Un\s+Pedida)/i.test(trimmedLine)) {
+                    insideWinthorFornecedor = false;
+                    continue;
+                  }
+                  if (/^(?:PesoLiq|PesoBruto|Qtd\.?\s*Itens|Volumes|Cubagem|Observa[çc][õo]es|Assinatura\s+Fornecedor)/i.test(trimmedLine)) {
+                    insideWinthorFooter = true;
+                    continue;
+                  }
+                  if (insideWinthorFornecedor || insideWinthorFooter) {
+                    continue;
+                  }
+                }
 
                 // A.0.0 Sta Vitoria / Nazaria Store block header (e.g. "Loja: 01 - STA VITORIA 01 - CNPJ: 23917429000143")
                 const lojaHeaderMatch = trimmedLine.match(/^Loja:\s*(\d+)\s*[-–—]?\s*(.*?)(?:\s*[-–—]?\s*CNPJ:\s*([\d\.\/\-]+))?$/i);
@@ -1275,6 +1371,62 @@ export default function ImportPanel() {
                 }
 
                 // 2. Check for product patterns
+                // TOP PRIORITY 0: WinThor 210 ("210 - Emitir Pedido de Compra") product line
+                // e.g. "7896007550005 74046 FRALDA GERIAT. PLENITUD L24P22 G/XG PLUS 30 0 1 0 6 FR/2 UN 12 92,230000 0,00 1.106,76"
+                // e.g. "63312 7896007550043 24348 FRALDA GERIAT. PLENITUD PT 08 P/MED -1 0 4 0 2 FR/4 PC 8 35,989716 0,00 287,92"
+                const winthor210ProdRegex = /^\s*(?:([A-Za-z0-9\-\.\/]{2,15})\s+)?(\d{8,14})\s+(\d{1,10})\s+(.*?)\s+(-?\d+(?:[.,]\d+)?)(?:\s+-?\d+(?:[.,]\d+)?){2,4}\s+([A-Za-z0-9\/\-]{1,12})\s+([A-Za-z]{1,6})\s+(\d+(?:[.,]\d+)?)\s+([\d\.,]+)\s+([\d\.,]+)\s+([\d\.,]+)\s*$/;
+                const winthorMatch = trimmedLine.match(winthor210ProdRegex);
+                if (winthorMatch) {
+                  const codFab = winthorMatch[1] || '';
+                  const ean = normalizeEAN(winthorMatch[2]);
+                  const codInterno = winthorMatch[3] || '';
+                  const desc = winthorMatch[4].trim();
+                  const quantity = Math.max(1, Math.round(parseFlexibleNumber(winthorMatch[8])));
+                  const priceVal = parseFlexibleNumber(winthorMatch[9]);
+
+                  if (!currentClientObj) {
+                    currentClientObj = {
+                      orderNumber: pageNumeroPedido || undefined,
+                      numeroPedido: pageNumeroPedido || undefined,
+                      clientName: 'Cliente Não Identificado',
+                      cnpj: '',
+                      items: [],
+                      headerInfo: {
+                        fornecedor: pageFornecedor || 'NAZARIA DISTRIBUIDORA',
+                        condPgto: pageCondPgto || '',
+                        status: 'Pendente',
+                        dataEntrega: pageDtEntrega || pageDtEmissao || '',
+                        cotacao: pageNumeroPedido ? `Pedido #${pageNumeroPedido}` : 'PEDIDO DE COMPRA'
+                      }
+                    };
+                    importResults.push(currentClientObj);
+                  }
+
+                  const product = findProductByBarcodeOrCode(ean, allProducts, [codFab, codInterno]);
+                  const finalEan = product?.ean || ean;
+                  const finalDesc = product?.description || desc;
+                  const inferredMfr = normalizeImportedManufacturer('', product?.manufacturer, finalDesc);
+
+                  const existingItem = currentClientObj.items.find((item: any) => normalizeEAN(item.ean) === normalizeEAN(finalEan));
+                  if (existingItem) {
+                    existingItem.quantity += quantity;
+                  } else {
+                    currentClientObj.items.push({
+                      code: codInterno,
+                      supplierCode: codFab,
+                      ean: finalEan,
+                      quantity,
+                      description: finalDesc,
+                      found: !!product,
+                      product,
+                      price: priceVal || product?.finalPrice || 0,
+                      manufacturer: inferredMfr
+                    });
+                  }
+                  unmatchedBuffer = [];
+                  continue;
+                }
+
                 // TOP PRIORITY 1: Relatório de Pedido de Compras Pattern (Nazaria / Drogaria Ferreira / Alpha7)
                 // e.g. "7896007542864 ABS INTERNO INTIMUS M KIMBERLY-CLA UN 1 X 1 4"
                 // e.g. "7896007550890 ABS INTIMUS GEL NOTURNO SUAVE C/A KIMBERLY-CLA UN 1 X 1 3"
@@ -1996,7 +2148,7 @@ export default function ImportPanel() {
             // Tertiary fallback: Image-only / Print-to-PDF pages -> render to Canvas & scan via AI or Local OCR
             if (finalResults.length === 0 && pdf.numPages > 0) {
               if (!isBatch) toast.loading('PDF sem texto selecionável. Reconhecendo campos via OCR...', { id: 'pdf-ocr' });
-              const pagesToScan = Math.min(pdf.numPages, 5);
+              const pagesToScan = Math.min(pdf.numPages, 30);
               for (let pIdx = 1; pIdx <= pagesToScan; pIdx++) {
                 try {
                   const page = await pdf.getPage(pIdx);

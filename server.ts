@@ -207,6 +207,14 @@ REGRAS OBRIGATÓRIAS E CRITÉRIOS DE EXTRAÇÃO:
      * Extraia "Data" para \`headerInfo.dataEntrega\` e "Observação" para \`headerInfo.observacao\`.
    - Layout Nazaria / Drogaria Ferreira:
      * Cabeçalho clássico: "Filial: 001 07176442/0001-32 DROGARIA FERREIRA - MATRIZ Forma de Pagamento: 70/80/90", "Numero Pedido: 017367".
+   - Layout WinThor 210 ("210 - Emitir Pedido de Compra" / "COMPRA MERC."):
+     * Cada página/seção traz "Número do Pedido: 455330" e uma linha de cliente compradora:
+       "Empresa 0 TOUREIRO ATACAREJO LTDA   COMPRA MERC.   CNPJ: 47079903000173"
+     * ATENÇÃO CRÍTICA: Logo abaixo aparece o bloco "Fornecedor NAZARIA DIST.PROD.FARM.LTDA ... CNPJ 07.224.991/0015-30". Esse CNPJ do Fornecedor NÃO é o cliente — o CNPJ do cliente é SEMPRE o da linha "Empresa"!
+     * Nos itens desse layout (colunas: Cód.Fáb. | Codbarras | Código | Descrição | Estoque Disp. | GiroMes DEZ/NOV/OUT | QT Caixa | Emb | Un | QT Pedida | Pr. Líquido | Vl. ST. | Vlr. Total):
+       - \`ean\` = coluna "Codbarras" (8-14 dígitos). \`code\` = "Código", \`supplierCode\` = "Cód.Fáb.".
+       - \`quantity\` = coluna **"QT Pedida"** (NÃO use "Estoque Disp.", "GiroMes" ou "QT Caixa"!).
+       - \`price\` = coluna "Pr. Líquido" (confira: \`QT Pedida * Pr. Líquido ≈ Vlr. Total\`).
    - REGRA DE OURO: NUNCA misture itens de CNPJs ou filiais diferentes em um único pedido! Cada CNPJ/filial DEVE ser um objeto separado na lista de resposta.
 
 2. ITENS, CÓDIGO DE BARRAS (EAN) E QUANTIDADE (QTDE) - PRECISÃO ABSOLUTA:
@@ -2563,7 +2571,7 @@ function readCurrentVersionMetadata(): { version: string; buildTime: number } {
   const distPath = path.join(process.cwd(), 'dist', 'version.json');
   const pubPath = path.join(process.cwd(), 'public', 'version.json');
 
-  let version = "2.5.13";
+  let version = "2.5.14";
   let buildTime = 0;
 
   // In production, dist/version.json matches the compiled bundle; in dev, public/version.json reflects the active dev build
