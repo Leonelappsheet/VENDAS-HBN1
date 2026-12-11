@@ -251,3 +251,71 @@ export function normalizeEAN(ean: any): string {
   }
   return s;
 }
+
+/**
+ * Parses order dates from ISO strings, pt-BR strings ("18/11/2026, 13:16:52"),
+ * Excel/Sheets serial numbers, or epoch milliseconds. Returns epoch ms or 0 if invalid.
+ */
+export function parseOrderDate(val: any): number {
+  if (val === null || val === undefined || val === '') return 0;
+
+  if (val instanceof Date) {
+    const t = val.getTime();
+    return isNaN(t) ? 0 : t;
+  }
+
+  if (typeof val === 'number') {
+    if (!isFinite(val) || val <= 0) return 0;
+    // Excel / Google Sheets serial date (e.g. 46344.55)
+    if (val > 20000 && val < 100000) {
+      return Math.round((val - 25569) * 86400 * 1000);
+    }
+    // Unix seconds vs milliseconds
+    return val < 100000000000 ? val * 1000 : val;
+  }
+
+  const s = String(val).trim();
+  if (!s) return 0;
+
+  // Numeric string
+  if (/^\d+(\.\d+)?$/.test(s)) {
+    return parseOrderDate(Number(s));
+  }
+
+  // Brazilian DD/MM/YYYY or DD-MM-YYYY (with optional HH:mm[:ss]) — checked BEFORE native Date()
+  // so dates like "07/11/2026" are never misread as MM/DD/YYYY.
+  const brMatch = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:[,\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?/);
+  if (brMatch) {
+    const day = parseInt(brMatch[1], 10);
+    const month = parseInt(brMatch[2], 10);
+    let year = parseInt(brMatch[3], 10);
+    if (year < 100) year += 2000;
+    const hour = brMatch[4] ? parseInt(brMatch[4], 10) : 12;
+    const min = brMatch[5] ? parseInt(brMatch[5], 10) : 0;
+    const sec = brMatch[6] ? parseInt(brMatch[6], 10) : 0;
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const d = new Date(year, month - 1, day, hour, min, sec);
+      if (!isNaN(d.getTime())) return d.getTime();
+    }
+  }
+
+  // ISO YYYY-MM-DD (without time -> anchor at noon local to avoid UTC-day shift)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const d = new Date(`${s}T12:00:00`);
+    if (!isNaN(d.getTime())) return d.getTime();
+  }
+
+  const parsed = Date.parse(s);
+  return isNaN(parsed) ? 0 : parsed;
+}
+
+export function formatOrderDateBR(val: any, withTime = false): string {
+  const ts = parseOrderDate(val);
+  if (!ts) return String(val || '');
+  const d = new Date(ts);
+  if (withTime) {
+    return d.toLocaleString('pt-BR');
+  }
+  return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+

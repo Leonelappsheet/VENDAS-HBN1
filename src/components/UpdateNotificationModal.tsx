@@ -1,15 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { RefreshCw, Sparkles, X, Check } from 'lucide-react';
-import { doc, onSnapshot } from 'firebase/firestore';
+import { doc, onSnapshot, getDocFromServer } from 'firebase/firestore';
 import { db } from '../lib/firebase';
-
-interface VersionResponse {
-  version: string;
-  buildTime: number;
-  buildHash?: string;
-  timestamp?: number;
-}
+import { applyHardAppUpdate, fetchLatestServerVersion } from '../utils/appUpdater';
 
 // Running build time and version baked into bundle at build time
 const RUNNING_BUILD_TIME = (typeof __APP_BUILD_TIME__ !== 'undefined' && Number(__APP_BUILD_TIME__))
@@ -18,7 +12,7 @@ const RUNNING_BUILD_TIME = (typeof __APP_BUILD_TIME__ !== 'undefined' && Number(
 
 const RUNNING_VERSION = (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__)
   ? __APP_VERSION__
-  : '2.5.1';
+  : '2.5.13';
 
 export default function UpdateNotificationModal() {
   const [hasUpdate, setHasUpdate] = useState(false);
@@ -26,150 +20,141 @@ export default function UpdateNotificationModal() {
   const [isUpdating, setIsUpdating] = useState(false);
   const [latestBuildTime, setLatestBuildTime] = useState<number>(0);
   const [latestVersion, setLatestVersion] = useState<string>(RUNNING_VERSION);
+  const [latestSource, setLatestSource] = useState<'http' | 'firestore' | 'event'>('http');
   const isCheckingRef = useRef(false);
-  const mountTimeRef = useRef<number>(Date.now());
-  const initialFirestoreSnapshotHandledRef = useRef(false);
 
-  // Initialize client's applied build time on mount so that fresh visits or reloads never falsely show the popup
+  // Sync running HTTP build time with localStorage cleanly (never fall back to Date.now())
   useEffect(() => {
     try {
-      const stored = localStorage.getItem('hbn1_applied_build_time');
-      const storedTime = stored ? Number(stored) : 0;
-      if (!storedTime || (RUNNING_BUILD_TIME > 0 && storedTime < RUNNING_BUILD_TIME)) {
-        localStorage.setItem('hbn1_applied_build_time', String(RUNNING_BUILD_TIME || Date.now()));
+      if (RUNNING_BUILD_TIME > 0) {
+        const stored = localStorage.getItem('hbn1_applied_build_time');
+        const storedTime = stored ? Number(stored) : 0;
+        if (!storedTime || storedTime < RUNNING_BUILD_TIME || storedTime > Date.now() + 60000) {
+          localStorage.setItem('hbn1_applied_build_time', String(RUNNING_BUILD_TIME));
+        }
         localStorage.setItem('hbn1_applied_version', RUNNING_VERSION);
       }
     } catch (_) {}
   }, []);
 
-  // Check version against client's local acknowledged version and running build
-  const evaluateVersion = (serverTime: number, versionStr?: string, source: 'http' | 'firestore' | 'event' = 'http') => {
+  // Evaluate HTTP builds vs Firestore broadcast events independently so a broadcast Date.now()
+  // never suppresses a future HTTP deployment on mobile or tablet.
+  const evaluateVersion = (
+    serverTime: number,
+    versionStr?: string,
+    source: 'http' | 'firestore' | 'event' = 'http'
+  ) => {
     if (!serverTime || isNaN(serverTime) || serverTime <= 0) return;
 
-    // 1. Current code running in this browser tab
-    // If the server buildTime is less than or equal to what is already executing in this tab, there is NO update.
-    if (RUNNING_BUILD_TIME > 0 && serverTime <= RUNNING_BUILD_TIME) {
-      setHasUpdate(false);
+    if (source === 'http') {
+      const isDifferentVersion = Boolean(versionStr && versionStr !== RUNNING_VERSION);
+      const isNewerHttpBuild = RUNNING_BUILD_TIME > 0 && serverTime > (RUNNING_BUILD_TIME + 3000);
+
+      if (isNewerHttpBuild || isDifferentVersion) {
+        console.log(
+          `[UpdateSystem] Nova build detectada (HTTP)! Servidor: ${serverTime} (${versionStr}), Executando: ${RUNNING_BUILD_TIME} (${RUNNING_VERSION})`
+        );
+        setLatestBuildTime(serverTime);
+        setLatestSource('http');
+        if (versionStr) setLatestVersion(versionStr);
+        setHasUpdate(true);
+
+        const dismissedBuildTime = sessionStorage.getItem('hbn1_dismissed_build_time');
+        setIsMinimized(dismissedBuildTime === String(serverTime));
+      } else {
+        setHasUpdate(false);
+      }
       return;
     }
 
-    // 2. Last build applied/acknowledged by user
-    let lastAppliedTime = RUNNING_BUILD_TIME;
+    // Firestore broadcast or manual event
+    let ackedBroadcastTime = RUNNING_BUILD_TIME;
     try {
-      const lastAppliedStr = localStorage.getItem('hbn1_applied_build_time');
-      if (lastAppliedStr) {
-        lastAppliedTime = Math.max(lastAppliedTime, Number(lastAppliedStr));
+      const ackStr = localStorage.getItem('hbn1_acked_broadcast_time');
+      if (ackStr) {
+        ackedBroadcastTime = Math.max(ackedBroadcastTime, Number(ackStr));
       }
     } catch (_) {}
 
-    // 3. For Firestore real-time listener:
-    // When the listener first connects on mount, it receives whatever document was stored previously.
-    // If that document was written BEFORE this browser tab was mounted, it's historical!
-    // The user already downloaded the latest files when loading the page.
-    if (source === 'firestore') {
-      if (serverTime <= mountTimeRef.current || serverTime <= lastAppliedTime) {
-        return;
-      }
-    }
+    const isNewBroadcast = serverTime > (ackedBroadcastTime + 3000) && (RUNNING_BUILD_TIME === 0 || serverTime > RUNNING_BUILD_TIME);
+    const hasNewerVersion = Boolean(versionStr && versionStr !== RUNNING_VERSION);
 
-    // 4. Threshold: Only notify if serverTime is genuinely newer than what is currently running
-    // (buffer of at least 3000ms to avoid clock skew or sub-second file writing differences)
-    const isGenuinelyNewer = serverTime > (lastAppliedTime + 3000);
-    const hasNewerVersion = Boolean(versionStr && versionStr !== RUNNING_VERSION && serverTime > lastAppliedTime);
-
-    if (isGenuinelyNewer || hasNewerVersion) {
-      console.log(`[UpdateSystem] Nova versão detectada (${source})! Servidor: ${serverTime} (${versionStr}), Executando: ${RUNNING_BUILD_TIME} (${RUNNING_VERSION})`);
+    if (isNewBroadcast || hasNewerVersion || source === 'event') {
+      console.log(`[UpdateSystem] Notificação (${source}) recebida: ${serverTime} (${versionStr})`);
       setLatestBuildTime(serverTime);
+      setLatestSource(source);
       if (versionStr) setLatestVersion(versionStr);
       setHasUpdate(true);
 
-      const isDismissedInSession = sessionStorage.getItem('hbn1_update_dismissed_session') === 'true';
-      if (isDismissedInSession) {
+      const dismissedBuildTime = sessionStorage.getItem('hbn1_dismissed_build_time');
+      if (dismissedBuildTime === String(serverTime) && source !== 'event') {
         setIsMinimized(true);
+      } else if (source !== 'event') {
+        setIsMinimized(false);
       }
-    } else {
-      // Already on latest version
-      setHasUpdate(false);
     }
   };
 
-  // Fetch version from server endpoints
-  const checkVersion = async () => {
+  // Fetch version from server endpoints and check Firestore from server on resume
+  const checkVersion = async (alsoCheckFirestoreFromServer = false) => {
     if (isCheckingRef.current || isUpdating) return;
     isCheckingRef.current = true;
 
     try {
-      const cacheBuster = Date.now();
-      let data: VersionResponse | null = null;
-
-      // 1. Try /api/version
-      try {
-        const res = await fetch(`/api/version?t=${cacheBuster}`, {
-          headers: { 'Cache-Control': 'no-cache, no-store' },
-          cache: 'no-store'
-        });
-        if (res.ok) {
-          data = await res.json();
-        }
-      } catch (_) {}
-
-      // 2. Fallback to /version.json if /api/version failed
-      if (!data) {
-        try {
-          const res = await fetch(`/version.json?t=${cacheBuster}`, {
-            headers: { 'Cache-Control': 'no-cache, no-store' },
-            cache: 'no-store'
-          });
-          if (res.ok) {
-            data = await res.json();
-          }
-        } catch (_) {}
+      const swReg = (window as any).__swRegistration;
+      if (swReg && typeof swReg.update === 'function') {
+        swReg.update().catch(() => {});
       }
 
+      const data = await fetchLatestServerVersion();
       if (data && typeof data.buildTime === 'number') {
         evaluateVersion(data.buildTime, data.version, 'http');
       }
+
+      if (alsoCheckFirestoreFromServer) {
+        try {
+          const versionDocRef = doc(db, 'system_settings', 'app_version');
+          const snap = await getDocFromServer(versionDocRef);
+          if (snap.exists()) {
+            const fsData = snap.data();
+            if (fsData?.buildTime) {
+              evaluateVersion(Number(fsData.buildTime), fsData.version || RUNNING_VERSION, 'firestore');
+            }
+          }
+        } catch (_) {}
+      }
     } catch (err) {
-      console.debug('[UpdateSystem] Erro ao verificar versão via HTTP:', err);
+      console.debug('[UpdateSystem] Erro ao verificar versão:', err);
     } finally {
       isCheckingRef.current = false;
     }
   };
 
   useEffect(() => {
-    // 1. Initial check on mount
-    checkVersion();
+    // 1. Initial check on mount (HTTP + Firestore server check to bypass stale IndexedDB cache on mobile/tablet)
+    checkVersion(true);
 
-    // 2. Periodic polling every 30 seconds
-    const interval = setInterval(checkVersion, 30000);
+    // 2. Periodic HTTP polling every 20 seconds
+    const interval = setInterval(() => checkVersion(false), 20000);
 
-    // 3. Listen to real-time broadcast in Firestore (sub-second broadcast across all clients)
+    // 3. Real-time Firestore listener (ignoring pure metadata-only snapshots)
     let unsubscribeFirestore: (() => void) | null = null;
     try {
       const versionDocRef = doc(db, 'system_settings', 'app_version');
-      unsubscribeFirestore = onSnapshot(versionDocRef, (snapshot) => {
-        if (!initialFirestoreSnapshotHandledRef.current) {
-          initialFirestoreSnapshotHandledRef.current = true;
-          // Initial snapshot on mount: only evaluate if newer than mount time
-          if (snapshot.exists()) {
-            const data = snapshot.data();
-            if (data?.buildTime && Number(data.buildTime) > mountTimeRef.current) {
-              evaluateVersion(Number(data.buildTime), data.version, 'firestore');
+      unsubscribeFirestore = onSnapshot(
+        versionDocRef,
+        (snapshot) => {
+          if (snapshot.exists() && !snapshot.metadata.fromCache) {
+            const firestoreData = snapshot.data();
+            if (firestoreData?.buildTime) {
+              evaluateVersion(Number(firestoreData.buildTime), firestoreData.version || RUNNING_VERSION, 'firestore');
             }
           }
-          return;
+        },
+        (err) => {
+          console.debug('[UpdateSystem] Firestore realtime listener info:', err.message);
         }
-
-        if (snapshot.exists()) {
-          const firestoreData = snapshot.data();
-          if (firestoreData?.buildTime) {
-            console.log('[UpdateSystem] Broadcast Firestore em tempo real recebido:', firestoreData);
-            evaluateVersion(Number(firestoreData.buildTime), firestoreData.version || RUNNING_VERSION, 'firestore');
-          }
-        }
-      }, (err) => {
-        console.debug('[UpdateSystem] Firestore realtime listener info:', err.message);
-      });
+      );
     } catch (err) {
       console.debug('[UpdateSystem] Falha ao conectar snapshot Firestore:', err);
     }
@@ -180,73 +165,48 @@ export default function UpdateNotificationModal() {
         evaluateVersion(Number(e.detail.buildTime), e.detail.version, 'event');
         setIsMinimized(false);
       } else if (e.detail?.type === 'sw-update') {
-        checkVersion();
+        checkVersion(false);
       }
     };
     window.addEventListener('app-update-available', handleTrigger);
 
-    // 5. Visibility and Focus triggers
+    // 5. Visibility, Focus, Pageshow (BFCache on mobile Safari/Chrome), and Online triggers
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        checkVersion();
+        checkVersion(true);
       }
     };
+    const handlePageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) {
+        checkVersion(true);
+      }
+    };
+    const handleResume = () => checkVersion(true);
+
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('focus', checkVersion);
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('pageshow', handlePageShow);
+    window.addEventListener('online', handleResume);
 
     return () => {
       clearInterval(interval);
       if (unsubscribeFirestore) unsubscribeFirestore();
       window.removeEventListener('app-update-available', handleTrigger);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('focus', checkVersion);
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('pageshow', handlePageShow);
+      window.removeEventListener('online', handleResume);
     };
   }, []);
 
   const handleApplyUpdate = async () => {
     setIsUpdating(true);
-
     try {
-      const targetTime = latestBuildTime > 0 ? latestBuildTime : Date.now();
-
-      // 1. Mark this build as acknowledged and applied locally
-      localStorage.setItem('hbn1_applied_build_time', String(targetTime));
-      if (latestVersion) {
-        localStorage.setItem('hbn1_applied_version', latestVersion);
-      }
-      sessionStorage.removeItem('hbn1_update_dismissed_session');
-
-      // 2. Tell Service Worker to activate immediately and skip waiting
-      if (typeof (window as any).__updateSW === 'function') {
-        try {
-          await (window as any).__updateSW(true);
-        } catch (_) {}
-      }
-
-      // 3. Clear browser CacheStorage
-      if ('caches' in window) {
-        try {
-          const keys = await caches.keys();
-          await Promise.all(keys.map(k => caches.delete(k)));
-        } catch (_) {}
-      }
-
-      // 4. Update service worker registrations
-      if ('serviceWorker' in navigator) {
-        try {
-          const registrations = await navigator.serviceWorker.getRegistrations();
-          for (const reg of registrations) {
-            await reg.update();
-          }
-        } catch (_) {}
-      }
-
-      // 5. Hard reload page with cache-busting param
-      setTimeout(() => {
-        const currentUrl = new URL(window.location.href);
-        currentUrl.searchParams.set('_v', Date.now().toString());
-        window.location.replace(currentUrl.toString());
-      }, 400);
+      await applyHardAppUpdate({
+        targetBuildTime: latestBuildTime > 0 ? latestBuildTime : undefined,
+        targetVersion: latestVersion || undefined,
+        source: latestSource
+      });
     } catch (e) {
       console.error('[UpdateSystem] Erro ao aplicar atualização:', e);
       window.location.reload();
@@ -254,7 +214,7 @@ export default function UpdateNotificationModal() {
   };
 
   const handleDismiss = () => {
-    sessionStorage.setItem('hbn1_update_dismissed_session', 'true');
+    sessionStorage.setItem('hbn1_dismissed_build_time', String(latestBuildTime || Date.now()));
     setIsMinimized(true);
   };
 

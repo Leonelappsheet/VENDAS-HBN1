@@ -13,6 +13,7 @@ import { useNavigate } from 'react-router-dom';
 import { dataService } from '../services/dataService';
 import { useAuth } from '../contexts/AuthContext';
 import { Order, Product, Client } from '../types';
+import { formatOrderDateBR } from '../lib/utils';
 
 export default function Dashboard() {
   const navigate = useNavigate();
@@ -50,7 +51,7 @@ export default function Dashboard() {
   
   // Daily Sales Analysis
   const salesByDate = filteredOrders.reduce((acc: any, curr) => {
-    const date = new Date(curr.date).toLocaleDateString('pt-BR');
+    const date = formatOrderDateBR(curr.date);
     acc[date] = (acc[date] || 0) + curr.total;
     return acc;
   }, {});

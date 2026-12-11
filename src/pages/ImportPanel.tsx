@@ -35,8 +35,10 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import ExcelJS from 'exceljs';
 import { preloadProductThumbnails } from '../utils/imageExportHelper';
-import { findBestMatchingClient, formatCNPJ } from '../utils/clientMatcher';
-import { findBestMatchingProduct } from '../utils/productMatcher';
+import { findBestMatchingClient, formatCNPJ, normalizeCNPJDigits } from '../utils/clientMatcher';
+import { findBestMatchingProduct, findProductByBarcodeOrCode, extractBarcodeFromToken } from '../utils/productMatcher';
+import { recognizeOrderWithLocalOcr, parseFlexibleAmFarmaOcrLine, parseOcrOrderText } from '../utils/localOrderOcr';
+import { applyHardAppUpdate } from '../utils/appUpdater';
 import { REGIONALS, getRegionalLabel, RegionalKey } from '../constants/regionals';
 
 function enhanceResultsWithSuggestions(resultsList: any[], catalogProducts: any[]): any[] {
@@ -103,6 +105,9 @@ import {
 
 function inferManufacturer(desc: string): string | null {
   const d = desc.toUpperCase();
+  if (d.includes('APTAMIL') || d.includes('FORTINI') || d.includes('PREGOMIN') || d.includes('NEOCATE') || d.includes('MILNUTRI') || d.includes('NUTRIDRINK') || d.includes('SOUVENAID') || d.includes('DANONE')) {
+    return 'DANONE';
+  }
   if (d.includes('DOVE') || d.includes('REXONA') || d.includes('REX ') || d.includes('SEDA') || d.includes('CLOSE UP') || d.includes('CLOSEUP') || d.includes('CLEAR') || d.includes('BEAUTY PLANET') || d.includes('LUX') || d.includes('AXE')) {
     return 'UNILEVER';
   }
@@ -130,6 +135,43 @@ function inferManufacturer(desc: string): string | null {
   return null;
 }
 
+function normalizeImportedManufacturer(rawMfr?: string | null, productMfr?: string | null, desc = ''): string {
+  if (productMfr && productMfr.trim()) return productMfr.trim().toUpperCase();
+  const inferred = inferManufacturer(desc);
+  if (rawMfr && rawMfr.trim()) {
+    const clean = rawMfr.trim().toUpperCase();
+    if (clean.includes('DANONE')) return 'DANONE';
+    if (clean.includes('KIMBERLY')) return 'KIMBERLY CLARK';
+    if (clean.includes('UNILEVER')) return 'UNILEVER';
+    if (clean.includes('KENVUE') || clean.includes('JOHNSON')) return 'JOHNSON & JOHNSON';
+    if (clean.includes('OMRON')) return 'OMRON';
+    return clean.split('/')[0].trim() || clean;
+  }
+  return inferred || 'OUTROS';
+}
+
+function parseAmFarmaOrderLine(trimmedLine: string): {
+  code: string;
+  ean: string;
+  supplierCode: string;
+  description: string;
+  manufacturer: string;
+  quantity: number;
+  price: number;
+} | null {
+  const parsed = parseFlexibleAmFarmaOcrLine(trimmedLine);
+  if (!parsed) return null;
+  return {
+    code: parsed.code || '',
+    ean: parsed.ean,
+    supplierCode: parsed.supplierCode || '',
+    description: parsed.description,
+    manufacturer: parsed.manufacturer || '',
+    quantity: parsed.quantity,
+    price: parsed.price
+  };
+}
+
 export default function ImportPanel() {
   const { profile } = useAuth();
   const navigate = useNavigate();
@@ -154,6 +196,8 @@ export default function ImportPanel() {
   // Substitution & Description Matching State
   const [replacingItem, setReplacingItem] = useState<{ clientIdx: number; itemIdx: number; item: any } | null>(null);
   const [replacementSearch, setReplacementSearch] = useState<string>('');
+  const [linkingClientIdx, setLinkingClientIdx] = useState<number | null>(null);
+  const [linkClientSearch, setLinkClientSearch] = useState<string>('');
 
   useEffect(() => {
     if (replacingItem?.item) {
@@ -288,6 +332,33 @@ export default function ImportPanel() {
     return lines.map(line => {
       const trimmed = line.trim();
       if (!trimmed) return null;
+
+      // Skip metadata / header / footer lines when pasting full AM Farma / ERP Pedido de Compra text
+      if (/^(pedido de compra|razão social:|razao social:|nome fantasia:|cnpj:|endereço:|endereco:|data:|observação:|observacao:|código\s+cód\.?\s*barra|qtde produtos:|itens:|total:)/i.test(trimmed)) {
+        return null;
+      }
+
+      // Check if pasted row matches AM Farma 9-column format (extracts Cód. Barra + Qtde, skipping Estoq.)
+      const amFarmaRow = parseAmFarmaOrderLine(trimmed);
+      if (amFarmaRow) {
+        const product = findProductByBarcodeOrCode(amFarmaRow.ean, allProducts, [amFarmaRow.supplierCode, amFarmaRow.code]);
+        let error: string | null = null;
+        if (!product) {
+          error = 'Não encontrado';
+        } else if (product.stock <= 0) {
+          error = 'Sem estoque';
+        } else if (amFarmaRow.quantity > product.stock) {
+          error = `Estoque insuficiente (Disponível: ${product.stock})`;
+        }
+
+        return {
+          inputLine: line,
+          code: amFarmaRow.ean,
+          quantity: amFarmaRow.quantity,
+          product,
+          error
+        };
+      }
       
       // Split by tab, space, semicolon, comma, or vertical bar
       const parts = trimmed.split(/[\t\s,;|]+/);
@@ -303,12 +374,7 @@ export default function ImportPanel() {
       }
       
       // Look up product by EAN or ID (code)
-      const cleanCode = code.replace(/^0+/, '');
-      const product = allProducts.find(p => {
-        const pEanClean = p.ean ? p.ean.replace(/^0+/, '') : '';
-        const pIdClean = p.id ? p.id.replace(/^0+/, '') : '';
-        return pEanClean === cleanCode || pIdClean === cleanCode || p.ean === code || p.id === code || normalizeEAN(p.ean) === normalizeEAN(code);
-      }) || null;
+      const product = findProductByBarcodeOrCode(code, allProducts, [code]);
       
       let error: string | null = null;
       if (!product) {
@@ -328,6 +394,22 @@ export default function ImportPanel() {
       };
     }).filter(Boolean);
   }, [bulkImportText, allProducts]);
+
+  // Auto-detect CNPJ if pasted inside bulk import text
+  useEffect(() => {
+    if (!bulkImportText.trim() || selectedImportClient || allClients.length === 0) return;
+    const cnpjMatch = bulkImportText.match(/CNPJ:?\s*([\d\.\/\-]{11,18})/i);
+    if (cnpjMatch) {
+      const razaoMatch = bulkImportText.match(/Raz[ãa]o\s+Social:\s*([^\n\r]+)/i);
+      const fantasiaMatch = bulkImportText.match(/Nome\s+Fantasia:\s*([^\n\r]+)/i);
+      const rawName = (fantasiaMatch?.[1] || razaoMatch?.[1] || '').split(/CNPJ:|Endere/i)[0].trim();
+      const matched = findBestMatchingClient(cnpjMatch[1], rawName, allClients);
+      if (matched) {
+        setSelectedImportClient(matched);
+        toast.success(`Cliente identificado pelo CNPJ: ${matched.name}`);
+      }
+    }
+  }, [bulkImportText, allClients, selectedImportClient]);
 
   const bulkImportTotal = useMemo(() => {
     return parsedBulkItems.reduce((acc, item) => {
@@ -486,7 +568,15 @@ export default function ImportPanel() {
         console.warn('Silent fallback for Firestore saveCart failure:', fsErr);
       }
 
-      toast.success(`${selectedItems.length} itens adicionados ao carrinho de ${client.name}`);
+      toast.success(`${selectedItems.length} itens adicionados ao carrinho de ${client.name}`, {
+        action: {
+          label: 'Ir ao Pedido',
+          onClick: () => {
+            localStorage.setItem('selectedClient', JSON.stringify(client));
+            navigate('/catalog');
+          }
+        }
+      });
       
       // Uncheck items for this client after adding to cart
       const newChecked = new Set(checkedItems);
@@ -520,7 +610,34 @@ export default function ImportPanel() {
       setAllProducts(products);
       setAllClients(clients);
       setLoading(false);
-      setResults(prev => enhanceResultsWithSuggestions(prev, products));
+      setResults(prev => {
+        const rematchBarcode = prev.map(res => ({
+          ...res,
+          items: (res.items || []).map((item: any) => {
+            if (item.found && item.product) return item;
+            const exactProd = findProductByBarcodeOrCode(item.ean, products, [item.supplierCode, item.code]);
+            if (exactProd) {
+              return {
+                ...item,
+                found: true,
+                product: exactProd,
+                ean: exactProd.ean || item.ean,
+                description: exactProd.description || item.description,
+                price: item.price || exactProd.finalPrice || 0,
+                manufacturer: normalizeImportedManufacturer(item.manufacturer, exactProd.manufacturer, exactProd.description || item.description)
+              };
+            }
+            return item;
+          })
+        }));
+        const withSuggestions = enhanceResultsWithSuggestions(rematchBarcode, products);
+        return withSuggestions.map(res => {
+          if (res.client || !clients.length) return res;
+          const matched = findBestMatchingClient(res.cnpj, res.clientName, clients) ||
+                          (res.tradeName ? findBestMatchingClient(res.cnpj, res.tradeName, clients) : null);
+          return matched ? { ...res, client: matched, clientName: matched.name } : res;
+        });
+      });
     }).catch(err => {
       console.error('Error fetching data for regional:', err);
       setLoading(false);
@@ -536,78 +653,79 @@ export default function ImportPanel() {
     setIsDragging(false);
   };
 
-  const processFile = async (file: File) => {
-    setLoading(true);
-    setResults([]);
-    setCheckedItems(new Set());
-    
-    try {
-      const ext = file.name.split('.').pop()?.toLowerCase();
-      setCheckedItems(new Set());
-      
-      if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
-        const reader = new FileReader();
-        reader.onload = (e) => {
-          try {
-            const data = new Uint8Array(e.target?.result as ArrayBuffer);
-            const workbook = XLSX.read(data, { type: 'array' });
-            const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-            const rows = XLSX.utils.sheet_to_json(firstSheet);
-            
-             // Basic validation and mapping
-             const mapped = rows.map((row: any) => {
-               const rawEan = String(row.EAN || row.ean || row.Barras || row.barras || row['Barras'] || row['BARRAS'] || row['Código Barras'] || row['Codigo Barras'] || row['Código de Barras'] || row['CODIGO EAN'] || row.CODIGO || row['EAN13'] || '');
-               const ean = normalizeEAN(rawEan);
-               const quantity = parseInt(row.Quantidade || row.qtd || row.qty || row['Qtd'] || row['QTD'] || row['QUANT'] || row['QUANTIDADE'] || 1);
-               
-               // Try to find product in catalog using normalized EAN comparison
-               const product = allProducts.find(p => normalizeEAN(p.ean) === ean);
-               
-               return {
-                 ean,
-                 quantity: isNaN(quantity) ? 1 : quantity,
-                 description: product?.description || row.Descrição || row.desc || row['Produto'] || row['PRODUTO'] || 'Produto não encontrado',
-                 found: !!product,
-                 product: product
-               };
-             }).filter(r => r.ean);
+  const readFileAsDataURL = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (e) => resolve((e.target?.result as string) || '');
+      reader.onerror = () => reject(new Error(`Erro ao ler arquivo ${file.name}`));
+      reader.readAsDataURL(file);
+    });
 
-            const splitResults = splitResultsByManufacturer([{
-              clientName: 'Importação Manual',
-              cnpj: '',
-              items: mapped
-            }]);
-            setResults(splitResults);
+  const extractOrdersFromSingleFile = async (
+    file: File,
+    catalogProducts: any[],
+    catalogClients: any[],
+    isBatch = false
+  ): Promise<any[]> => {
+    const allProducts = catalogProducts;
+    const allClients = catalogClients;
+    const ext = file.name.split('.').pop()?.toLowerCase();
 
-            const initialChecked = new Set<string>();
-            splitResults.forEach((res, cIdx) => {
-              res.items.forEach((item: any, iIdx: number) => {
-                if (item.found) {
-                  initialChecked.add(`${cIdx}-${iIdx}`);
-                }
-              });
-            });
-            setCheckedItems(initialChecked);
+    if (ext === 'xlsx' || ext === 'xls' || ext === 'csv') {
+      const arrayBuffer = await file.arrayBuffer();
+      const data = new Uint8Array(arrayBuffer);
+      const workbook = XLSX.read(data, { type: 'array' });
+      const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
+      const rows = XLSX.utils.sheet_to_json(firstSheet);
 
-            toast.success(`${mapped.length} itens identificados`);
-          } catch (err) {
-            console.error('Excel parse error:', err);
-            toast.error('Erro ao ler planilha');
-          } finally {
-            setLoading(false);
-          }
+      // Extract optional CNPJ from spreadsheet rows if present
+      const firstRowWithCnpj: any = rows.find((r: any) => r.CNPJ || r.cnpj || r['CNPJ Cliente']);
+      const excelCnpj = firstRowWithCnpj ? String(firstRowWithCnpj.CNPJ || firstRowWithCnpj.cnpj || firstRowWithCnpj['CNPJ Cliente'] || '') : '';
+      const cleanExcelCnpj = normalizeCNPJDigits(excelCnpj);
+      const matchedExcelClient = cleanExcelCnpj ? findBestMatchingClient(cleanExcelCnpj, '', allClients) : null;
+
+      // Basic validation and mapping (supports Cód. Barra & Qtde columns)
+      const mapped = rows.map((row: any) => {
+        const rawEan = String(
+          row['Cód. Barra'] || row['Cod. Barra'] || row['Cód Barra'] || row['Cod Barra'] || row['COD. BARRA'] || row['CÓD. BARRA'] ||
+          row.EAN || row.ean || row.Barras || row.barras || row['Barras'] || row['BARRAS'] ||
+          row['Código Barras'] || row['Codigo Barras'] || row['Código de Barras'] || row['CODIGO EAN'] || row['EAN13'] || row.CODIGO || ''
+        );
+        const ean = extractBarcodeFromToken(rawEan);
+        const rawQty = row.Qtde ?? row.QTDE ?? row.qtde ?? row['Qtde.'] ?? row['Qtd.'] ?? row.Quantidade ?? row.qtd ?? row.qty ?? row['Qtd'] ?? row['QTD'] ?? row['QUANT'] ?? row['QUANTIDADE'] ?? 1;
+        const quantity = Math.round(parseFlexibleNumber(rawQty)) || 1;
+        const supplierCode = String(row['Cód. Prod. Fornecedor'] || row['Cod. Prod. Fornecedor'] || '');
+        const internalCode = String(row['Código'] || row['Codigo'] || '');
+        const rawDesc = String(row['Nome do produto'] || row['Nome do Produto'] || row.Descrição || row.desc || row['Produto'] || row['PRODUTO'] || '');
+        const rawMfr = String(row.Fabricante || row.FABRICANTE || row.Indústria || row.Industria || '');
+
+        const product = findProductByBarcodeOrCode(rawEan, allProducts, [supplierCode, internalCode]);
+
+        return {
+          ean: product?.ean || ean,
+          quantity: isNaN(quantity) || quantity <= 0 ? 1 : quantity,
+          description: product?.description || rawDesc || 'Produto não encontrado',
+          found: !!product,
+          product: product,
+          manufacturer: normalizeImportedManufacturer(rawMfr, product?.manufacturer, rawDesc)
         };
-        reader.readAsArrayBuffer(file);
-      } else if (ext === 'pdf') {
-        const reader = new FileReader();
-        reader.onload = async (e) => {
-          try {
-            const typedarray = new Uint8Array(e.target?.result as ArrayBuffer);
-            const pdf = await pdfjs.getDocument(typedarray).promise;
-            const pageTexts: { pageIndex: number; text: string }[] = [];
-            
-            for (let i = 1; i <= pdf.numPages; i++) {
-              const page = await pdf.getPage(i);
+      }).filter(r => r.ean);
+
+      if (mapped.length === 0) return [];
+      return [{
+        client: matchedExcelClient || null,
+        clientName: matchedExcelClient?.name || 'Importação Manual',
+        cnpj: cleanExcelCnpj || '',
+        items: mapped
+      }];
+    } else if (ext === 'pdf') {
+      const arrayBuffer = await file.arrayBuffer();
+      const typedarray = new Uint8Array(arrayBuffer);
+      const pdf = await pdfjs.getDocument(typedarray).promise;
+      const pageTexts: { pageIndex: number; text: string }[] = [];
+      
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
               const textContent = await page.getTextContent();
               const items = textContent.items as any[];
               
@@ -675,15 +793,17 @@ export default function ImportPanel() {
               let pageDtEmissao = '';
               let pageFornecedor = '';
 
-              // Pre-scan page text for order-level headers so they are immediately available
-              const numPedMatch = pageText.match(/(?:N[úu]mero\s*(?:do\s*)?Pedido|N[º°\.]*\s*Pedido|Numero\s*Pedido|Pedido\s*N[º°\.]*|Ordem\s*de\s*Compra)\s*[:#]?\s*([0-9A-Za-z\-_]+)/i);
+              const numPedMatch = pageText.match(/(?:N[úu]mero\s*(?:do\s*)?Pedido|N[º°\.]*\s*Pedido|Numero\s*Pedido|Pedido\s*n[º°\.]*|Ordem\s*de\s*Compra)\s*[:#]?\s*([0-9A-Za-z\-_]+)/i);
               if (numPedMatch) pageNumeroPedido = numPedMatch[1].trim();
 
-              const dtMatch = pageText.match(/Dt\.\s*Emiss[ãa]o\s*Pedido:\s*([0-9\/]+)/i);
+              const dtMatch = pageText.match(/(?:Dt\.\s*Emiss[ãa]o\s*Pedido|Data)\s*:\s*([0-9\/]+)/i);
               if (dtMatch) pageDtEmissao = dtMatch[1].trim();
 
               const dtEntregaMatch = pageText.match(/Dt\.\s*Entrega:\s*([0-9\/]+)/i);
               const pageDtEntrega = dtEntregaMatch ? dtEntregaMatch[1].trim() : '';
+
+              const obsMatch = pageText.match(/Observa[çc][ãa]o\s*:\s*([^\n\r]+)/i);
+              const pageObservacao = obsMatch ? obsMatch[1].trim() : '';
 
               const formaPgtoMatch = pageText.match(/Forma\s*(?:de\s*)?pagamento:\s*([^\s\n]+)/i);
               const pageCondPgto = formaPgtoMatch ? formaPgtoMatch[1].trim() : '';
@@ -961,8 +1081,8 @@ export default function ImportPanel() {
                   }
                 }
 
-                // D. INOVAFARMA header
-                const inovafarmaMatch = trimmedLine.match(/Razão\s+Social:\s*([^\n]+)/i);
+                // D. INOVAFARMA / AM Farma header
+                const inovafarmaMatch = trimmedLine.match(/Raz[ãa]o\s+Social:\s*([^\n]+)/i);
 
                 if (codigoMatch) {
                   const orderCode = codigoMatch[1];
@@ -1029,27 +1149,39 @@ export default function ImportPanel() {
                   name = name.replace(/[\s\-–—]+$/, '').trim();
 
                   let cnpj = '';
-                  const cnpjMatch = trimmedLine.match(/CNPJ:\s*([\d\.\/\-]+)/i);
+                  const cnpjMatch = trimmedLine.match(/CNPJ:\s*([\d\.\/\-]+)/i) || pageText.match(/CNPJ:\s*([\d\.\/\-]{11,18})/i);
                   if (cnpjMatch) {
-                    cnpj = cnpjMatch[1].trim().replace(/[^\d]/g, '');
+                    cnpj = normalizeCNPJDigits(cnpjMatch[1]);
                   }
 
+                  const fantasiaMatch = pageText.match(/Nome\s+Fantasia:\s*([^\n\r]+)/i);
+                  let tradeName = fantasiaMatch ? fantasiaMatch[1].trim() : '';
+                  ['Endereço', 'Endereco', 'CNPJ', 'Data'].forEach(kw => {
+                    const idx = tradeName.toLowerCase().indexOf(kw.toLowerCase());
+                    if (idx !== -1) tradeName = tradeName.substring(0, idx).trim();
+                  });
+
                   currentClientObj = {
+                    orderNumber: pageNumeroPedido || undefined,
+                    numeroPedido: pageNumeroPedido || undefined,
                     clientName: name,
+                    tradeName: tradeName || undefined,
                     cnpj: cnpj,
                     items: [],
                     headerInfo: {
-                      fornecedor: 'INOVAFARMA',
+                      fornecedor: pageFornecedor || 'PEDIDO DE COMPRA',
                       condPgto: '',
                       status: 'Pendente',
-                      dataEntrega: '',
-                      cotacao: 'INOVAFARMA'
+                      dataEntrega: pageDtEntrega || pageDtEmissao || '',
+                      cotacao: pageNumeroPedido ? `Pedido nº ${pageNumeroPedido}` : 'PEDIDO DE COMPRA',
+                      observacao: pageObservacao || ''
                     }
                   };
                   importResults.push(currentClientObj);
                   unmatchedBuffer = [];
 
-                  const matchedClient = findBestMatchingClient(cnpj, name, allClients);
+                  const matchedClient = findBestMatchingClient(cnpj, name, allClients) ||
+                                        (tradeName ? findBestMatchingClient(cnpj, tradeName, allClients) : null);
                   if (matchedClient) {
                     currentClientObj.client = matchedClient;
                     currentClientObj.clientName = matchedClient.name;
@@ -1414,6 +1546,57 @@ export default function ImportPanel() {
                   }
                 }
 
+                // A.0.5 AM Farma / ERP 9-column PEDIDO DE COMPRA pattern
+                // Columns: Código | Cód. Barra | Cód. Prod. Fornecedor | Nome do produto | Fabricante | Estoq. | Qtde | Preço | Total
+                const amFarmaParsed = parseAmFarmaOrderLine(trimmedLine);
+                if (amFarmaParsed) {
+                  if (!currentClientObj) {
+                    const pageTopText = pageLines.slice(0, 12).join(' ');
+                    const topCnpjMatch = pageTopText.match(/CNPJ:?\s*([\d\.\/\-]{11,18})/i);
+                    const topCnpj = topCnpjMatch ? normalizeCNPJDigits(topCnpjMatch[1]) : '';
+                    const matchedClient = findBestMatchingClient(topCnpj, '', allClients);
+
+                    currentClientObj = {
+                      orderNumber: pageNumeroPedido || undefined,
+                      numeroPedido: pageNumeroPedido || undefined,
+                      clientName: matchedClient?.name || 'Cliente Não Identificado',
+                      cnpj: topCnpj,
+                      client: matchedClient || null,
+                      items: [],
+                      headerInfo: {
+                        fornecedor: pageFornecedor || 'PEDIDO DE COMPRA',
+                        condPgto: '',
+                        status: 'Pendente',
+                        dataEntrega: pageDtEntrega || pageDtEmissao || '',
+                        cotacao: pageNumeroPedido ? `Pedido nº ${pageNumeroPedido}` : 'PEDIDO DE COMPRA',
+                        observacao: pageObservacao || ''
+                      }
+                    };
+                    importResults.push(currentClientObj);
+                  }
+
+                  const product = findProductByBarcodeOrCode(amFarmaParsed.ean, allProducts, [amFarmaParsed.supplierCode, amFarmaParsed.code]);
+                  const finalEan = product?.ean || amFarmaParsed.ean;
+                  const finalDesc = product?.description || amFarmaParsed.description;
+                  const inferredMfr = normalizeImportedManufacturer(amFarmaParsed.manufacturer, product?.manufacturer, finalDesc);
+
+                  if (!currentClientObj.items.find((item: any) => normalizeEAN(item.ean) === normalizeEAN(finalEan))) {
+                    currentClientObj.items.push({
+                      code: amFarmaParsed.code,
+                      supplierCode: amFarmaParsed.supplierCode,
+                      ean: finalEan,
+                      quantity: amFarmaParsed.quantity,
+                      description: finalDesc,
+                      found: !!product,
+                      product: product,
+                      price: amFarmaParsed.price || product?.finalPrice || 0,
+                      manufacturer: inferredMfr
+                    });
+                  }
+                  unmatchedBuffer = [];
+                  continue;
+                }
+
                 // A. INOVAFARMA product pattern
                 const inovafarmaProdRegex = /^(\d+)\s+(\d{13})\s+(?:(\d{4,8})\s+)?(.*?)\s+([\s\-]?\d+)\s+(\d+)\s+([\d\.]+,\d{2})\s+([\d\.]+,\d{2})$/;
                 const inovafarmaMatchRow = trimmedLine.match(inovafarmaProdRegex);
@@ -1433,15 +1616,16 @@ export default function ImportPanel() {
                     importResults.push(currentClientObj);
                   }
 
-                  const product = allProducts.find(prod => normalizeEAN(prod.ean) === ean);
+                  const product = findProductByBarcodeOrCode(ean, allProducts, [inovafarmaMatchRow[3], inovafarmaMatchRow[1]]);
                   if (!currentClientObj.items.find((item: any) => normalizeEAN(item.ean) === ean)) {
                     currentClientObj.items.push({
-                      ean,
+                      ean: product?.ean || ean,
                       quantity: isNaN(quantity) ? 1 : quantity,
                       description: product?.description || desc,
                       found: !!product,
                       product: product,
-                      price: priceVal || product?.finalPrice || 0
+                      price: priceVal || product?.finalPrice || 0,
+                      manufacturer: normalizeImportedManufacturer('', product?.manufacturer, desc)
                     });
                   }
                   unmatchedBuffer = [];
@@ -1773,151 +1957,353 @@ export default function ImportPanel() {
             });
 
             // Filter out clients with no items
-            const finalResults = mergedResults.filter(r => r.items.length > 0);
-            const splitFinalResults = splitResultsByManufacturer(finalResults);
+            let finalResults = mergedResults.filter(r => r.items.length > 0);
 
-            if (splitFinalResults.length > 0) {
-              setResults(splitFinalResults);
-              
-              // Auto-check all found items across all clients
-              const initialChecked = new Set<string>();
-              splitFinalResults.forEach((res, cIdx) => {
-                res.items.forEach((item: any, iIdx: number) => {
-                  if (item.found) initialChecked.add(`${cIdx}-${iIdx}`);
+            // Secondary text-based fallback (e.g. AM Farma text layout where headers were split across PDF lines)
+            if (finalResults.length === 0) {
+              const combinedPdfText = pageTexts.map(p => p.text).join('\n');
+              const parsedFromText = parseOcrOrderText(combinedPdfText);
+              if (parsedFromText.length > 0) {
+                finalResults = parsedFromText.map(order => {
+                  const cleanCnpj = normalizeCNPJDigits(order.cnpj || '');
+                  const matchedClient =
+                    findBestMatchingClient(cleanCnpj, order.clientName, allClients) ||
+                    (order.tradeName ? findBestMatchingClient(cleanCnpj, order.tradeName, allClients) : null);
+                  return {
+                    ...order,
+                    cnpj: cleanCnpj,
+                    client: matchedClient || null,
+                    clientName: matchedClient?.name || order.clientName,
+                    numeroPedido: order.orderNumber || '',
+                    items: order.items.map(it => {
+                      const product = findProductByBarcodeOrCode(it.ean, allProducts, [it.supplierCode, it.code]);
+                      const finalDesc = product?.description || it.description;
+                      return {
+                        ...it,
+                        ean: product?.ean || it.ean,
+                        description: finalDesc,
+                        found: !!product,
+                        product,
+                        price: it.price || product?.finalPrice || 0,
+                        manufacturer: normalizeImportedManufacturer(it.manufacturer, product?.manufacturer, finalDesc)
+                      };
+                    })
+                  };
                 });
-              });
-              setCheckedItems(initialChecked);
-              
-              toast.success(`${splitFinalResults.length} pedidos de indústrias identificados no PDF`);
-            } else {
-              toast.error('Nenhum item identificado no PDF. Verifique o formato.');
+              }
             }
-          } catch (err) {
-            console.error('PDF parse error:', err);
-            toast.error('Erro ao ler PDF');
-          } finally {
-            setLoading(false);
+
+            // Tertiary fallback: Image-only / Print-to-PDF pages -> render to Canvas & scan via AI or Local OCR
+            if (finalResults.length === 0 && pdf.numPages > 0) {
+              if (!isBatch) toast.loading('PDF sem texto selecionável. Reconhecendo campos via OCR...', { id: 'pdf-ocr' });
+              const pagesToScan = Math.min(pdf.numPages, 5);
+              for (let pIdx = 1; pIdx <= pagesToScan; pIdx++) {
+                try {
+                  const page = await pdf.getPage(pIdx);
+                  const viewport = page.getViewport({ scale: 2.5 });
+                  const canvas = document.createElement('canvas');
+                  canvas.width = Math.ceil(viewport.width);
+                  canvas.height = Math.ceil(viewport.height);
+                  const ctx = canvas.getContext('2d');
+                  if (!ctx) continue;
+                  await page.render({ canvasContext: ctx, viewport, canvas } as any).promise;
+
+                  let pageOrders: any[] = [];
+                  try {
+                    const aiRes = await fetch('/api/gemini/scan-order', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ image: canvas.toDataURL('image/png') })
+                    });
+                    const ct = aiRes.headers.get('content-type') || '';
+                    if (aiRes.ok && ct.includes('application/json')) {
+                      const json = await aiRes.json();
+                      if (Array.isArray(json) && json.length > 0) pageOrders = json;
+                    }
+                  } catch (_) {}
+
+                  if (pageOrders.length === 0) {
+                    const localRes = await recognizeOrderWithLocalOcr(canvas);
+                    pageOrders = localRes.orders;
+                  }
+
+                  pageOrders.forEach(order => {
+                    const cleanCnpj = normalizeCNPJDigits(order.cnpj || '');
+                    const matchedClient =
+                      findBestMatchingClient(cleanCnpj, order.clientName, allClients) ||
+                      (order.tradeName ? findBestMatchingClient(cleanCnpj, order.tradeName, allClients) : null);
+                    const mappedItems = (order.items || []).map((it: any) => {
+                      const rawEan = extractBarcodeFromToken(String(it.ean || ''));
+                      const product = findProductByBarcodeOrCode(rawEan, allProducts, [it.supplierCode, it.code]);
+                      const finalDesc = product?.description || it.description || 'Produto não encontrado';
+                      return {
+                        code: it.code || '',
+                        supplierCode: it.supplierCode || '',
+                        ean: product?.ean || rawEan,
+                        quantity: Math.round(parseFlexibleNumber(it.quantity)) || 1,
+                        description: finalDesc,
+                        found: !!product,
+                        product,
+                        price: parseFlexibleNumber(it.price) || product?.finalPrice || 0,
+                        manufacturer: normalizeImportedManufacturer(it.manufacturer, product?.manufacturer, finalDesc)
+                      };
+                    }).filter((it: any) => it.ean || it.description);
+
+                    if (mappedItems.length > 0) {
+                      finalResults.push({
+                        client: matchedClient || null,
+                        clientName: matchedClient?.name || order.clientName || order.tradeName || 'Cliente Não Identificado',
+                        tradeName: order.tradeName || '',
+                        cnpj: cleanCnpj,
+                        orderNumber: order.orderNumber || '',
+                        numeroPedido: order.orderNumber || '',
+                        headerInfo: order.headerInfo || {
+                          fornecedor: 'PEDIDO DE COMPRA',
+                          condPgto: '',
+                          status: 'Pendente',
+                          dataEntrega: new Date().toLocaleDateString('pt-BR'),
+                          cotacao: order.orderNumber ? `Pedido nº ${order.orderNumber}` : 'OCR PDF'
+                        },
+                        items: mappedItems
+                      });
+                    }
+                  });
+                } catch (ocrPageErr) {
+                  console.warn(`[PDF OCR] Falha na página ${pIdx}:`, ocrPageErr);
+                }
+              }
+              if (!isBatch) toast.dismiss('pdf-ocr');
+            }
+
+            return finalResults;
+    } else if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp') {
+      const base64Image = await readFileAsDataURL(file);
+      if (!base64Image) return [];
+
+      if (!isBatch) toast.loading("Analisando pedido na imagem...", { id: "image-scan" });
+      let rawOrders: any[] = [];
+
+      // 1. Try Gemini Vision endpoint first when available
+      try {
+        const response = await fetch("/api/gemini/scan-order", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({ image: base64Image })
+        });
+
+        const ct = response.headers.get('content-type') || '';
+        if (response.ok && ct.includes('application/json')) {
+          const aiOrders = await response.json();
+          if (Array.isArray(aiOrders) && aiOrders.length > 0) {
+            rawOrders = aiOrders;
           }
-        };
-        reader.readAsArrayBuffer(file);
-      } else if (ext === 'png' || ext === 'jpg' || ext === 'jpeg' || ext === 'webp') {
-        const reader = new FileReader();
-        reader.onload = async (e) => {
-          try {
-            const base64Image = e.target?.result as string;
-            if (!base64Image) {
-              toast.error("Erro ao ler o arquivo de imagem.");
-              setLoading(false);
-              return;
-            }
-
-            toast.loading("Analisando imagem com Inteligência Artificial...", { id: "image-scan" });
-            const response = await fetch("/api/gemini/scan-order", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json"
-              },
-              body: JSON.stringify({ image: base64Image })
-            });
-
-            if (!response.ok) {
-              const errData = await response.json();
-              throw new Error(errData.error || "Erro na resposta do servidor.");
-            }
-
-            const rawOrders = await response.json();
-            if (!Array.isArray(rawOrders) || rawOrders.length === 0) {
-              toast.dismiss("image-scan");
-              toast.error("Nenhum pedido detectado na imagem.");
-              setLoading(false);
-              return;
-            }
-
-            // Map and validate extracted orders against local catalog and clients
-            const finalOrders = rawOrders.map((order: any) => {
-              const cleanCnpj = order.cnpj ? order.cnpj.replace(/[^\d]/g, '') : '';
-              
-              // Find matching client in database
-              const matchedClient = findBestMatchingClient(cleanCnpj, order.clientName, allClients);
-
-              const mappedItems = (order.items || []).map((item: any) => {
-                const ean = normalizeEAN(String(item.ean || ''));
-                const product = allProducts.find(p => normalizeEAN(p.ean) === ean);
-                const inferredMfr = product?.manufacturer || item.manufacturer || inferManufacturer(item.description || '') || 'OUTROS';
-                
-                return {
-                  ean,
-                  quantity: parseInt(item.quantity) || 1,
-                  description: product?.description || item.description || 'Produto não encontrado',
-                  found: !!product,
-                  product: product,
-                  price: parseFlexibleNumber(item.price) || product?.finalPrice || 0,
-                  manufacturer: inferredMfr
-                };
-              }).filter((item: any) => item.ean);
-
-              return {
-                client: matchedClient || null,
-                clientName: matchedClient?.name || order.clientName || 'Cliente Não Identificado',
-                cnpj: cleanCnpj,
-                headerInfo: {
-                  fornecedor: order.headerInfo?.fornecedor || 'IMPORTAÇÃO IMAGEM',
-                  condPgto: order.headerInfo?.condPgto || '',
-                  status: order.headerInfo?.status || 'Pendente',
-                  dataEntrega: order.headerInfo?.dataEntrega || new Date().toLocaleDateString('pt-BR'),
-                  cotacao: order.headerInfo?.cotacao || 'SCAN'
-                },
-                items: mappedItems
-              };
-            }).filter((order: any) => order.items.length > 0);
-
-            const splitFinalResults = splitResultsByManufacturer(finalOrders);
-
-            if (splitFinalResults.length > 0) {
-              setResults(splitFinalResults);
-              
-              // Auto-check all found items across all clients
-              const initialChecked = new Set<string>();
-              splitFinalResults.forEach((res, cIdx) => {
-                res.items.forEach((item: any, iIdx: number) => {
-                  if (item.found) initialChecked.add(`${cIdx}-${iIdx}`);
-                });
-              });
-              setCheckedItems(initialChecked);
-              
-              toast.success(`${splitFinalResults.length} pedidos identificados na imagem!`, { id: "image-scan" });
-            } else {
-              toast.error('Nenhum item válido identificado na imagem.', { id: "image-scan" });
-            }
-          } catch (err: any) {
-            console.error('Image scan error:', err);
-            toast.error(`Erro ao analisar imagem: ${err.message || err}`, { id: "image-scan" });
-          } finally {
-            setLoading(false);
-          }
-        };
-        reader.readAsDataURL(file);
-      } else {
-        toast.error('Formato não suportado. Use Excel, CSV, PDF ou Imagem (PNG/JPG).');
+        } else {
+          const errText = await response.text().catch(() => '');
+          console.warn("[ImageScan] Gemini indisponível ou retornou HTML, ativando OCR local:", response.status, ct, errText.slice(0, 120));
+        }
+      } catch (aiErr) {
+        console.warn("[ImageScan] Erro na chamada Gemini, ativando OCR local:", aiErr);
       }
-    } catch (error) {
+
+      // 2. Automatic resilient fallback: local Canvas preprocessing + Tesseract OCR
+      if (!Array.isArray(rawOrders) || rawOrders.length === 0) {
+        if (!isBatch) toast.loading("Reconhecendo CNPJ, Códigos de Barras e Quantidades via OCR...", { id: "image-scan" });
+        const localOcrResult = await recognizeOrderWithLocalOcr(base64Image);
+        rawOrders = localOcrResult.orders;
+      }
+
+      if (!Array.isArray(rawOrders) || rawOrders.length === 0) {
+        if (!isBatch) toast.dismiss("image-scan");
+        return [];
+      }
+
+      // Map and validate extracted orders against local catalog and clients
+      const finalOrders = rawOrders.map((order: any) => {
+        const cleanCnpj = normalizeCNPJDigits(order.cnpj || '');
+
+        const matchedClient =
+          findBestMatchingClient(cleanCnpj, order.clientName, catalogClients) ||
+          (order.tradeName ? findBestMatchingClient(cleanCnpj, order.tradeName, catalogClients) : null);
+
+        const mappedItems = (order.items || []).map((item: any) => {
+          const rawEan = extractBarcodeFromToken(String(item.ean || ''));
+          const product = findProductByBarcodeOrCode(rawEan, catalogProducts, [item.supplierCode, item.code]);
+          const finalEan = product?.ean || rawEan;
+          const finalDesc = product?.description || item.description || 'Produto não encontrado';
+          const inferredMfr = normalizeImportedManufacturer(item.manufacturer, product?.manufacturer, finalDesc);
+          const parsedQty = Math.round(parseFlexibleNumber(item.quantity));
+
+          return {
+            code: item.code || '',
+            supplierCode: item.supplierCode || '',
+            ean: finalEan,
+            quantity: parsedQty > 0 ? parsedQty : 1,
+            description: finalDesc,
+            found: !!product,
+            product: product,
+            price: parseFlexibleNumber(item.price) || product?.finalPrice || 0,
+            manufacturer: inferredMfr
+          };
+        }).filter((item: any) => item.ean || item.description);
+
+        const orderNum = order.orderNumber || '';
+        return {
+          client: matchedClient || null,
+          clientName: matchedClient?.name || order.clientName || order.tradeName || 'Cliente Não Identificado',
+          tradeName: order.tradeName || '',
+          cnpj: cleanCnpj,
+          orderNumber: orderNum,
+          numeroPedido: orderNum,
+          headerInfo: {
+            fornecedor: order.headerInfo?.fornecedor || 'IMPORTAÇÃO IMAGEM',
+            condPgto: order.headerInfo?.condPgto || '',
+            status: order.headerInfo?.status || 'Pendente',
+            dataEntrega: order.headerInfo?.dataEntrega || new Date().toLocaleDateString('pt-BR'),
+            cotacao: order.headerInfo?.cotacao || (orderNum ? `Pedido nº ${orderNum}` : 'SCAN'),
+            observacao: order.headerInfo?.observacao || ''
+          },
+          items: mappedItems
+        };
+      }).filter((order: any) => order.items.length > 0);
+
+      if (!isBatch) toast.dismiss("image-scan");
+      return finalOrders;
+    } else {
+      throw new Error(`Formato não suportado (${file.name}). Use Excel, CSV, PDF ou Imagem (PNG/JPG).`);
+    }
+  };
+
+  const processFiles = async (inputFiles: File[]) => {
+    const files = inputFiles.filter(Boolean);
+    if (files.length === 0) return;
+
+    setLoading(true);
+    setResults([]);
+    setCheckedItems(new Set());
+
+    const isBatch = files.length > 1;
+
+    try {
+      // Ensure products & clients catalogs are available for immediate cross-matching
+      const [catalogProducts, catalogClients] = await Promise.all([
+        allProducts.length > 0 ? Promise.resolve(allProducts) : dataService.getAllProducts().catch(() => []),
+        allClients.length > 0 ? Promise.resolve(allClients) : dataService.getClients(undefined, true).catch(() => [])
+      ]);
+      if (allProducts.length === 0 && catalogProducts.length > 0) setAllProducts(catalogProducts);
+      if (allClients.length === 0 && catalogClients.length > 0) setAllClients(catalogClients);
+
+      const collectedOrders: any[] = [];
+      const failedFiles: string[] = [];
+
+      for (let idx = 0; idx < files.length; idx++) {
+        const file = files[idx];
+        if (isBatch) {
+          toast.loading(`Processando arquivo ${idx + 1} de ${files.length}: ${file.name}...`, { id: 'batch-import' });
+        }
+        try {
+          const ordersFromFile = await extractOrdersFromSingleFile(file, catalogProducts, catalogClients, isBatch);
+          if (ordersFromFile.length > 0) {
+            collectedOrders.push(...ordersFromFile);
+          } else {
+            failedFiles.push(file.name);
+          }
+        } catch (fileErr: any) {
+          console.error(`Erro ao processar ${file.name}:`, fileErr);
+          failedFiles.push(file.name);
+        }
+      }
+
+      if (isBatch) {
+        toast.dismiss('batch-import');
+      }
+
+      // Merge identical client+orderNumber across multiple files (e.g. multi-screenshot order), keeping distinct orders separate
+      const mergedAcrossFiles: any[] = [];
+      collectedOrders.forEach(res => {
+        const resCnpj = normalizeCNPJDigits(res.cnpj || '');
+        const resNum = String(res.orderNumber || res.numeroPedido || '').trim();
+        const existing = mergedAcrossFiles.find(m => {
+          const mCnpj = normalizeCNPJDigits(m.cnpj || '');
+          const mNum = String(m.orderNumber || m.numeroPedido || '').trim();
+          if (resNum && mNum && resNum === mNum) {
+            if (resCnpj && mCnpj) return resCnpj === mCnpj;
+            if (res.client && m.client) return res.client.id === m.client.id;
+          }
+          return false;
+        });
+
+        if (existing) {
+          res.items.forEach((item: any) => {
+            const existingItem = existing.items.find((ei: any) => normalizeEAN(ei.ean) === normalizeEAN(item.ean));
+            if (existingItem) {
+              existingItem.quantity += item.quantity;
+            } else {
+              existing.items.push(item);
+            }
+          });
+        } else {
+          mergedAcrossFiles.push(res);
+        }
+      });
+
+      const splitFinalResults = enhanceResultsWithSuggestions(
+        splitResultsByManufacturer(mergedAcrossFiles),
+        catalogProducts
+      );
+
+      if (splitFinalResults.length > 0) {
+        setResults(splitFinalResults);
+
+        const initialChecked = new Set<string>();
+        splitFinalResults.forEach((res, cIdx) => {
+          res.items.forEach((item: any, iIdx: number) => {
+            if (item.found) initialChecked.add(`${cIdx}-${iIdx}`);
+          });
+        });
+        setCheckedItems(initialChecked);
+
+        const totalItemsCount = splitFinalResults.reduce((acc, r) => acc + (r.items?.length || 0), 0);
+        const hasUnlinkedClient = splitFinalResults.some(r => !r.client);
+        const filesSummary = isBatch ? ` de ${files.length - failedFiles.length}/${files.length} arquivos` : '';
+        toast.success(
+          hasUnlinkedClient
+            ? `${splitFinalResults.length} pedido(s) (${totalItemsCount} itens)${filesSummary}! Clique em "Vincular Cliente" nos pedidos sem vínculo.`
+            : `${splitFinalResults.length} pedido(s) e ${totalItemsCount} itens identificados${filesSummary}!`
+        );
+        if (failedFiles.length > 0) {
+          toast.warning(`Não foi possível extrair itens de: ${failedFiles.join(', ')}`);
+        }
+      } else {
+        toast.error(
+          failedFiles.length > 0
+            ? `Nenhum item identificado em: ${failedFiles.join(', ')}. Verifique os arquivos.`
+            : 'Nenhum item válido identificado nos arquivos selecionados.'
+        );
+      }
+    } catch (error: any) {
       console.error('Import error:', error);
-      toast.error('Erro ao processar arquivo');
-      setLoading(false);
+      toast.dismiss('batch-import');
+      toast.dismiss('image-scan');
+      toast.dismiss('pdf-ocr');
+      toast.error(error?.message || 'Erro ao processar arquivos');
     } finally {
+      setLoading(false);
       setIsDragging(false);
     }
   };
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault();
-    const file = e.dataTransfer.files[0];
-    if (file) processFile(file);
+    const files: File[] = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length > 0) processFiles(files);
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) processFile(file);
+    const files: File[] = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) processFiles(files);
+    e.target.value = '';
   };
 
   const handleMakeAllOrders = async () => {
@@ -3394,23 +3780,37 @@ export default function ImportPanel() {
           </div>
           <h1 className="text-white font-display font-bold text-base uppercase tracking-tight">Importar Pedido</h1>
         </div>
-        <button 
-          onClick={async () => {
-            setLoading(true);
-            const [products, clients] = await Promise.all([
-              dataService.getAllProducts(),
-              dataService.getClients(undefined, true)
-            ]);
-            setAllProducts(products);
-            setAllClients(clients);
-            setLoading(false);
-            toast.success('Dados sincronizados com a planilha!');
-          }}
-          className="p-2 bg-white/10 rounded-full text-white hover:bg-white/20 transition-colors"
-          title="Sincronizar com Planilha"
-        >
-          <RefreshCw size={20} className={cn(loading && "animate-spin")} />
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={async () => {
+              toast.loading('Buscando e aplicando atualização...', { id: 'manual-app-update' });
+              await applyHardAppUpdate();
+            }}
+            className="px-3 py-2 bg-gradient-to-r from-[#FF6B00] to-[#F06292] hover:opacity-90 rounded-full text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md transition-all cursor-pointer"
+            title="Limpar cache e atualizar para a versão mais recente"
+          >
+            <Sparkles size={15} />
+            <span className="hidden sm:inline">Atualizar App</span>
+          </button>
+          <button 
+            onClick={async () => {
+              setLoading(true);
+              const [products, clients] = await Promise.all([
+                dataService.getAllProducts(),
+                dataService.getClients(undefined, true)
+              ]);
+              setAllProducts(products);
+              setAllClients(clients);
+              setLoading(false);
+              toast.success('Dados sincronizados com a planilha!');
+            }}
+            className="p-2 bg-white/10 rounded-full text-white hover:bg-white/20 transition-colors cursor-pointer"
+            title="Sincronizar com Planilha"
+          >
+            <RefreshCw size={20} className={cn(loading && "animate-spin")} />
+          </button>
+        </div>
       </header>
 
       <main className="p-4 max-w-5xl mx-auto space-y-6">
@@ -3432,6 +3832,7 @@ export default function ImportPanel() {
               id="fileInput" 
               className="hidden" 
               accept=".pdf,.xlsx,.xls,.csv,image/*"
+              multiple
               onChange={handleFileSelect}
             />
             <div className="w-20 h-20 bg-orange-100 dark:bg-orange-900/20 rounded-full flex items-center justify-center text-orange-600">
@@ -3440,7 +3841,7 @@ export default function ImportPanel() {
             <div>
               <h3 className="font-display font-bold text-xl text-gray-900 dark:text-white">Importar Pedido</h3>
               <p className="text-sm text-gray-500 mt-2">
-                PDF (A7 Pharma, HBN1), Excel/CSV<br />ou Imagem de Pedido
+                PDF (AM Farma, A7 Pharma, HBN1), Excel/CSV<br />ou Imagens de Pedido (vários arquivos)
               </p>
             </div>
             <div className="flex flex-col sm:flex-row gap-3 mt-4 w-full justify-center">
@@ -3451,7 +3852,7 @@ export default function ImportPanel() {
                 }}
                 className="bg-gradient-to-r from-[#FF6B00] to-[#F06292] text-white px-6 py-3 rounded-full font-bold text-xs uppercase tracking-wider shadow-lg hover:scale-[1.02] active:scale-[0.98] transition-transform cursor-pointer"
               >
-                Escolher arquivo
+                Escolher arquivos
               </button>
               <button 
                 onClick={(e) => {
@@ -3676,15 +4077,18 @@ export default function ImportPanel() {
                     <div className="bg-gradient-to-r from-[#FF6B00] to-[#F06292] p-6 text-white relative">
                       <div className="flex justify-between items-start gap-4">
                         <div className="flex-1 min-w-0">
-                          <h2 className="text-3xl font-black italic tracking-tighter uppercase leading-none font-display mb-4">Pedido Nº IMP</h2>
+                          <h2 className="text-3xl font-black italic tracking-tighter uppercase leading-none font-display mb-4">
+                            {res.orderNumber ? `Pedido Nº ${res.orderNumber}` : 'Pedido Nº IMP'}
+                          </h2>
                           
                           {res.headerInfo && (
                             <div className="flex flex-wrap gap-x-4 gap-y-1 mb-4 text-[9px] font-black uppercase opacity-90 tracking-tighter leading-tight">
                               {res.headerInfo.fornecedor && <span>INDÚSTRIA: {res.headerInfo.fornecedor}</span>}
                               {res.headerInfo.condPgto && <span>COND. PGTO: {res.headerInfo.condPgto}</span>}
                               {res.headerInfo.status && <span>STATUS: {res.headerInfo.status}</span>}
-                              {res.headerInfo.dataEntrega && <span>DATA ENTREGA: {res.headerInfo.dataEntrega}</span>}
+                              {res.headerInfo.dataEntrega && <span>DATA: {res.headerInfo.dataEntrega}</span>}
                               {res.headerInfo.cotacao && <span>IMPORTAÇÃO: {res.headerInfo.cotacao}</span>}
+                              {res.headerInfo.observacao && <span>OBS: {res.headerInfo.observacao}</span>}
                             </div>
                           )}
 
@@ -3696,14 +4100,33 @@ export default function ImportPanel() {
                               <h3 className="text-xl font-bold uppercase tracking-tight leading-none truncate mb-1">
                                 {res.clientName}
                               </h3>
-                              <div className="inline-flex items-center gap-2">
+                              <div className="inline-flex flex-wrap items-center gap-2">
                                 <div className="bg-white/20 backdrop-blur-md px-3 py-1 rounded-[8px] text-[10px] font-mono font-bold tracking-widest border border-white/10 uppercase">
-                                  {res.cnpj || 'CNPJ NÃO IDENTIFICADO'}
+                                  {res.cnpj ? formatCNPJ(res.cnpj) : 'CNPJ NÃO IDENTIFICADO'}
                                 </div>
-                                {!res.client && (
-                                  <div className="bg-white/10 backdrop-blur-md text-[8px] font-black uppercase px-2 py-1 rounded-[8px] border border-white/10">
-                                    Não Cadastrado
-                                  </div>
+                                {!res.client ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setLinkingClientIdx(clientIdx);
+                                      setLinkClientSearch(res.cnpj || res.tradeName || (res.clientName !== 'Cliente Não Identificado' ? res.clientName : '') || '');
+                                    }}
+                                    className="bg-white text-orange-600 hover:bg-orange-50 text-[10px] font-black uppercase px-2.5 py-1 rounded-[8px] shadow-sm transition-colors cursor-pointer flex items-center gap-1"
+                                  >
+                                    <Search size={11} /> Vincular Cliente
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setLinkingClientIdx(clientIdx);
+                                      setLinkClientSearch('');
+                                    }}
+                                    className="bg-white/15 hover:bg-white/25 text-white text-[9px] font-bold uppercase px-2 py-1 rounded-[8px] border border-white/15 transition-colors cursor-pointer"
+                                    title="Alterar cliente vinculado"
+                                  >
+                                    Alterar Cliente
+                                  </button>
                                 )}
                               </div>
                             </div>
@@ -4088,14 +4511,25 @@ export default function ImportPanel() {
                           </div>
                         </div>
                         
-                        <div className="flex items-center gap-4">
+                        <div className="flex items-center gap-3 flex-wrap justify-end">
                           <button 
                             onClick={() => toggleClientSelection(clientIdx)}
                             className="px-4 py-2 rounded-xl text-[11px] font-black uppercase text-gray-400 hover:text-[#FF6B00] transition-colors border border-gray-200 dark:border-gray-700"
                           >
                             {res.items.every((_: any, iIdx: number) => !_.found || checkedItems.has(`${clientIdx}-${iIdx}`)) ? 'Desmarcar Todos' : 'Marcar Todos'}
                           </button>
-                          {res.client && (
+                          {!res.client ? (
+                            <button 
+                              onClick={() => {
+                                setLinkingClientIdx(clientIdx);
+                                setLinkClientSearch(res.cnpj || res.tradeName || (res.clientName !== 'Cliente Não Identificado' ? res.clientName : '') || '');
+                              }}
+                              className="bg-gradient-to-r from-[#FF6B00] to-[#F06292] text-white px-6 py-3 rounded-2xl font-black text-sm shadow-xl flex items-center gap-2 hover:scale-[1.02] active:scale-[0.98] transition-all cursor-pointer"
+                            >
+                              <Search size={18} />
+                              Vincular Cliente para Fazer Pedido
+                            </button>
+                          ) : (
                             <button 
                               onClick={() => handleMakeSingleOrder(clientIdx)}
                               disabled={isProcessing}
@@ -4764,6 +5198,126 @@ export default function ImportPanel() {
                       </div>
                     ))
                   )}
+                </div>
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>
+
+        {/* Client Linking Modal */}
+        <AnimatePresence>
+          {linkingClientIdx !== null && (
+            <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.95, y: 10 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.95, y: 10 }}
+                className="bg-white dark:bg-gray-900 rounded-3xl max-w-xl w-full p-6 shadow-2xl border border-gray-100 dark:border-gray-800 max-h-[88vh] flex flex-col font-sans"
+              >
+                <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-gray-800">
+                  <div>
+                    <h3 className="text-lg font-black text-gray-900 dark:text-white uppercase font-display">
+                      Vincular Cliente ao Pedido
+                    </h3>
+                    <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
+                      Selecione o cliente do sistema correspondente ao CNPJ/nome importado.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setLinkingClientIdx(null)}
+                    className="p-2 rounded-full hover:bg-gray-100 dark:hover:bg-gray-800 text-gray-400 hover:text-gray-600 transition-colors cursor-pointer"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+
+                {results[linkingClientIdx] && (
+                  <div className="my-3 p-3 bg-orange-50/70 dark:bg-orange-950/20 rounded-2xl border border-orange-200/60 dark:border-orange-900/40 text-xs">
+                    <span className="font-bold text-orange-600 dark:text-orange-400 uppercase block text-[10px]">
+                      Dados extraídos do documento:
+                    </span>
+                    <p className="font-bold text-gray-900 dark:text-white uppercase">
+                      {results[linkingClientIdx].clientName}
+                      {results[linkingClientIdx].tradeName ? ` (${results[linkingClientIdx].tradeName})` : ''}
+                    </p>
+                    <p className="text-[11px] font-mono text-gray-500">
+                      CNPJ: {results[linkingClientIdx].cnpj ? formatCNPJ(results[linkingClientIdx].cnpj) : 'Não informado'}
+                    </p>
+                  </div>
+                )}
+
+                <div className="relative mb-3">
+                  <Search className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400" size={18} />
+                  <input
+                    type="text"
+                    value={linkClientSearch}
+                    onChange={(e) => setLinkClientSearch(e.target.value)}
+                    placeholder="Buscar por nome, fantasia, CNPJ ou ID..."
+                    className="w-full pl-10 pr-10 py-3 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl text-sm font-medium focus:ring-2 focus:ring-[#FF6B00] outline-none text-gray-900 dark:text-white"
+                    autoFocus
+                  />
+                  {linkClientSearch && (
+                    <button
+                      onClick={() => setLinkClientSearch('')}
+                      className="absolute right-3.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                    >
+                      <X size={16} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-h-[200px] max-h-[360px]">
+                  {allClients
+                    .filter(c => {
+                      if (!linkClientSearch.trim()) return true;
+                      const q = linkClientSearch.toLowerCase().trim();
+                      const qDigits = q.replace(/\D/g, '');
+                      const cnpjDigits = c.cnpj ? String(c.cnpj).replace(/\D/g, '') : '';
+                      return (
+                        c.name?.toLowerCase().includes(q) ||
+                        c.tradeName?.toLowerCase().includes(q) ||
+                        c.city?.toLowerCase().includes(q) ||
+                        c.id?.toString().toLowerCase().includes(q) ||
+                        (qDigits && cnpjDigits.includes(qDigits))
+                      );
+                    })
+                    .slice(0, 40)
+                    .map((client) => (
+                      <button
+                        key={client.id}
+                        type="button"
+                        onClick={() => {
+                          setResults(prev => prev.map((r, idx) =>
+                            idx === linkingClientIdx
+                              ? {
+                                  ...r,
+                                  client,
+                                  clientName: client.name,
+                                  cnpj: r.cnpj || normalizeCNPJDigits(client.cnpj || '')
+                                }
+                              : r
+                          ));
+                          toast.success(`Cliente "${client.name}" vinculado ao pedido!`);
+                          setLinkingClientIdx(null);
+                        }}
+                        className="w-full text-left p-3 bg-white dark:bg-gray-800/60 rounded-2xl border border-gray-100 dark:border-gray-800 hover:border-orange-300 dark:hover:border-orange-700 flex items-center justify-between gap-3 transition-all cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-xs uppercase text-gray-900 dark:text-white truncate">
+                            {client.tradeName || client.name}
+                          </p>
+                          <p className="text-[11px] text-gray-500 dark:text-gray-400 truncate">
+                            {client.name}
+                          </p>
+                          <p className="text-[10px] font-mono text-gray-400 mt-0.5">
+                            CNPJ: {client.cnpj ? formatCNPJ(client.cnpj) : 'N/A'} • ID: {client.id}
+                          </p>
+                        </div>
+                        <span className="px-3 py-1.5 bg-[#FF6B00] text-white rounded-xl text-[10px] font-black uppercase shrink-0">
+                          Vincular
+                        </span>
+                      </button>
+                    ))}
                 </div>
               </motion.div>
             </div>

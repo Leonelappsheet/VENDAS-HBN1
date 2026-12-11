@@ -107,7 +107,7 @@ const getInitialSpreadsheetId = () => {
 const DEFAULT_SPREADSHEET_ID = getInitialSpreadsheetId();
 
 const getRequestSpreadsheetId = (req: express.Request) => {
-  const headerId = req.headers['x-spreadsheet-id'] as string || req.query.spreadsheetId as string;
+  const headerId = (req.headers['x-spreadsheet-id'] as string) || (req.query.spreadsheetId as string) || (req.body?.spreadsheetId as string);
   
   const defaultTimon = '1X-c-rFaYMtGvHs2inspKlU2AYoTt5p-wB0Gr-AutAjs';
   const defaultThe = '1X-c-rFaYMtGvHs2inspKlU2AYoTt5p-wB0Gr-AutAjs';
@@ -188,43 +188,60 @@ apiRouter.post("/gemini/scan-order", async (req, res) => {
 
     console.log(`[Gemini OCR] Escaneando imagem de pedido. MIME: ${mimeType}, Tamanho base64: ${base64Data.length}`);
 
-    const prompt = `Você é um sistema especialista, analítico e ultra-criterioso de OCR e extração de dados para relatórios e pedidos de compra farmacêuticos e distribuidoras no Brasil (ex: Nazaria Distribuidora, Drogaria Ferreira, A7 Pharma / Alpha7, Inovafarma, Sta Vitória, etc.).
+    const prompt = `Você é um sistema especialista, analítico e ultra-criterioso de OCR e extração de dados para relatórios e pedidos de compra farmacêuticos e distribuidoras no Brasil (ex: AM Farma / Porto Alegre, Inovafarma, Nazaria Distribuidora, Drogaria Ferreira, A7 Pharma / Alpha7, Sta Vitória, etc.).
 
 Sua missão é analisar o documento/imagem/PDF fornecido e extrair COM TOTAL PRECISÃO E SEM OMITIR NENHUM ITEM E NENHUM CNPJ todos os blocos de pedidos presentes.
 
 REGRAS OBRIGATÓRIAS E CRITÉRIOS DE EXTRAÇÃO:
 1. MÚLTIPLOS CNPJS / FILIAIS / UNIDADES (SEPARAÇÃO OBRIGATÓRIA):
-   - Um relatório frequentemente possui múltiplos pedidos para LOJAS / FILIAIS DIFERENTES.
-   - Exemplo clássico no cabeçalho: "Filial: 001 07176442/0001-32 DROGARIA FERREIRA - MATRIZ Forma de Pagamento: 70/80/90", "Numero Pedido: 017367".
-   - Cada filial possui seu próprio CNPJ (ex: "07176442/0001-32" -> "07176442000132", "04603682/0001-88", "33724158/0001-63", "40306819/0001-04", "45592059/0001-54", "50338007/0001-96", "07176442/0002-13").
+   - Um relatório pode conter 1 pedido ou múltiplos pedidos para LOJAS / FILIAIS DIFERENTES.
+   - Layout AM Farma / ERP "PEDIDO DE COMPRA":
+     * Cabeçalho típico:
+       "Razão Social: A F M DE MELO LTDA"   "CNPJ: 05311730000631" (pode vir SEM pontos/barra/traço, 14 dígitos numéricos contínuos!)
+       "Nome Fantasia: PORTO ALEGRE"
+       "Data: 26/11/2026   Pedido nº: 8803"
+       "Observação: DANONE 9%DE DESCONTO"
+     * Extraia exatamente os 14 dígitos do campo "CNPJ:" para \`cnpj\` (mantenha zeros à esquerda, ex: "05311730000631").
+     * Extraia "Razão Social" para \`clientName\` e "Nome Fantasia" para \`tradeName\`.
+     * Extraia "Pedido nº" para \`orderNumber\` e coloque em \`headerInfo.cotacao\` (ex: "Pedido nº 8803").
+     * Extraia "Data" para \`headerInfo.dataEntrega\` e "Observação" para \`headerInfo.observacao\`.
+   - Layout Nazaria / Drogaria Ferreira:
+     * Cabeçalho clássico: "Filial: 001 07176442/0001-32 DROGARIA FERREIRA - MATRIZ Forma de Pagamento: 70/80/90", "Numero Pedido: 017367".
    - REGRA DE OURO: NUNCA misture itens de CNPJs ou filiais diferentes em um único pedido! Cada CNPJ/filial DEVE ser um objeto separado na lista de resposta.
-   - Se o documento tiver 7 filiais/CNPJs, você DEVE gerar exatamente 7 blocos separados, cada um contendo apenas os itens daquela filial correspondente.
-   - Extraia o CNPJ limpo (14 dígitos numéricos) ou com formato.
-   - Extraia a filial (ex: "001", "002", etc.) e o número do pedido (ex: "017367", "015794").
 
-2. ITENS E QUANTIDADES (EAN & QTD) - PRECISÃO MATEMÁTICA:
-   - ean: Código de barras EAN (8 a 14 dígitos, ex: "7896007542864", "7896007550890", "7896018700710").
-   - quantity: A QUANTIDADE pedida DEVE SER LIDA EXATAMENTE DA COLUNA 'Qtd' ou 'Qtd.'!
-     * ATENÇÃO COM A COLUNA 'Embalagem' (ex: "1 X 1", "1 X 12", "1 X 6"): Os números "1" dentro da coluna Embalagem NÃO são a quantidade pedida! Ignore os valores de Embalagem.
-     * Exemplo de linha do relatório Nazaria: "7896007542864 ABS INTERNO INTIMUS M KIMBERLY-CLA UN 1 X 1 4" -> Código/EAN: "7896007542864", Descrição: "ABS INTERNO INTIMUS M", Fabricante: "KIMBERLY-CLA", Und: "UN", Embalagem: "1 X 1", QUANTIDADE (quantity): 4! (Note que o preço após a quantidade pode estar vazio ou em branco, coloque price: 0).
-     * Exemplo de linha com fabricante composto: "7896018700710 SH HUGGIES 200ML J R UN 1 X 1 4" -> Código/EAN: "7896018700710", Descrição: "SH HUGGIES 200ML", Fabricante: "J R", QUANTIDADE (quantity): 4!
-     * Exemplo de linha com preço: "7891025120025 APTAMIL ACTIVE 800G DANONE UN 1 X 1 3 121,19" -> QUANTIDADE: 3, Preço: 121.19!
-     * CONFERÊNCIA MATEMÁTICA OBRIGATÓRIA: Em cada bloco do relatório há a linha de rodapé com 'Tot. Itens: [X] Tot. Unidade: [Y]'. A SOMA das quantidades ('quantity') de todos os itens extraídos do bloco DEVE SER RIGOROSAMENTE IGUAL ao valor de 'Tot. Unidade' (ex: 189 unidades na Filial 1, 34 unidades na Filial 2, etc.). Confira a soma antes de responder!
-   - description: Nome/descrição do produto.
-   - price: Preço unitário (se informado; caso esteja em branco, assuma 0).
-   - manufacturer: Fabricante/indústria (ex: "KIMBERLY-CLA", "J R", "DANONE", "UNILEVER", etc.).
+2. ITENS, CÓDIGO DE BARRAS (EAN) E QUANTIDADE (QTDE) - PRECISÃO ABSOLUTA:
+   - ATENÇÃO MÁXIMA PARA O LAYOUT "PEDIDO DE COMPRA" COM 9 COLUNAS:
+     Colunas: | Código | Cód. Barra | Cód. Prod. Fornecedor | Nome do produto | Fabricante | Estoq. | Qtde | Preço | Total |
+     * \`ean\`: DEVE ser lido EXATAMENTE da coluna **"Cód. Barra"** (código de barras com 8 a 14 dígitos, geralmente 13 dígitos começando com 789/790, ex: "7891025111832").
+       - ATENÇÃO: NÃO confunda "Cód. Barra" com a coluna anterior "Código" (código interno de 5-7 dígitos, ex: "1133301", "484401") nem com a coluna seguinte "Cód. Prod. Fornecedor" (ex: "1231351", que pode estar em branco na maioria das linhas)!
+       - Se o OCR juntar visualmente "Código" e "Cód. Barra", separe-os corretamente (o código de barras é o EAN de 13 dígitos à direita). Coloque "Código" opcionalmente em \`code\` e "Cód. Prod. Fornecedor" em \`supplierCode\`.
+     * \`quantity\`: DEVE ser lido EXATAMENTE da coluna **"Qtde"** (a coluna imediatamente à esquerda de "Preço" e "Total")!
+       - ALERTA CRÍTICO: A coluna **"Estoq."** (estoque atual da loja, ex: 4, 0, 0, 0) fica logo à esquerda de **"Qtde"** (24, 12, 12, 3)! NUNCA pegue o valor de "Estoq." no lugar de "Qtde"!
+       - Exemplo real desse layout:
+         Linha: "1133301 | 7891025111832 | (vazio) | APTAMIL 1 PREMIUM 400G | DANONE/FORMULAS | 4 | 24 | 32,71 | 785,04"
+         -> \`code\`: "1133301", \`ean\`: "7891025111832", \`description\`: "APTAMIL 1 PREMIUM 400G", \`manufacturer\`: "DANONE/FORMULAS", \`quantity\`: 24 (NÃO 4!), \`price\`: 32.71!
+         Linha: "1128501 | 7891025113201 | 1231351 | FORTINI 400G PLUS BAUNILHA | DANONE/FORMULAS | 0 | 12 | 59,01 | 708,12"
+         -> \`code\`: "1128501", \`ean\`: "7891025113201", \`supplierCode\`: "1231351", \`description\`: "FORTINI 400G PLUS BAUNILHA", \`manufacturer\`: "DANONE/FORMULAS", \`quantity\`: 12 (NÃO 0!), \`price\`: 59.01!
+     * CONFERÊNCIA MATEMÁTICA OBRIGATÓRIA PARA ESTE LAYOUT:
+       - Confira em cada linha: \`Qtde * Preço ≈ Total\` (ex: 24 * 32,71 = 785,04).
+       - Confira o rodapé: \`Qtde Produtos\` = número de itens extraídos (ex: 4) e \`Itens\` = SOMA exata das quantidades \`Qtde\` (ex: 24 + 12 + 12 + 3 = 51). Se a soma não bater com "Itens:", releia a coluna "Qtde"!
+
+   - PARA LAYOUT NAZARIA / RELATÓRIO DE COMPRAS:
+     * ATENÇÃO COM A COLUNA 'Embalagem' (ex: "1 X 1", "1 X 12"): Os números "1" dentro da coluna Embalagem NÃO são a quantidade pedida! Leia a coluna 'Qtd'.
+     * Confira o rodapé 'Tot. Itens: [X] Tot. Unidade: [Y]' para garantir que a soma das quantidades bata exatamente com 'Tot. Unidade'.
 
 3. CABEÇALHO DO PEDIDO (headerInfo):
-   - fornecedor: Nome do fornecedor/distribuidora (ex: "NAZARIA DIST PROD FARMACEUTICOS LTDA").
+   - fornecedor: Nome do fornecedor/distribuidora ou indústria principal (ex: "DANONE" ou "NAZARIA DIST PROD FARMACEUTICOS LTDA").
    - condPgto: Condição de pagamento se informada (ex: "70/80/90").
    - status: Status (ex: "Pendente").
-   - dataEntrega: Data de emissão ou entrega (ex: "16/09/2026").
-   - cotacao: Número do Pedido e Filial (ex: "Filial 001 - Pedido #017367").
+   - dataEntrega: Data do pedido ou entrega (ex: "26/11/2026").
+   - cotacao: Número do Pedido / Filial (ex: "Pedido nº 8803" ou "Filial 001 - Pedido #017367").
+   - observacao: Texto do campo Observação se houver (ex: "DANONE 9%DE DESCONTO").
 
-Seja 100% analítico e criterioso, garanta a separação precisa de cada CNPJ e a extração exata das quantidades de cada filial.`;
+Seja 100% analítico e criterioso, garanta a extração exata de cada CNPJ, Código de Barras (EAN) e Quantidade (Qtde).`;
 
     const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
+      model: "gemini-4-hydrogen",
       contents: {
         parts: [
           {
@@ -247,11 +264,19 @@ Seja 100% analítico e criterioso, garanta a separação precisa de cada CNPJ e 
             properties: {
               clientName: {
                 type: Type.STRING,
-                description: "Name of the client store/unidade"
+                description: "Razão Social or legal name of the client store/unidade"
+              },
+              tradeName: {
+                type: Type.STRING,
+                description: "Nome Fantasia of the client store if shown"
               },
               cnpj: {
                 type: Type.STRING,
-                description: "CNPJ of the client store/unidade"
+                description: "CNPJ of the client store/unidade (preserve 14 digits including leading zeros)"
+              },
+              orderNumber: {
+                type: Type.STRING,
+                description: "Order number (e.g. Pedido nº 8803)"
               },
               headerInfo: {
                 type: Type.OBJECT,
@@ -259,8 +284,9 @@ Seja 100% analítico e criterioso, garanta a separação precisa de cada CNPJ e 
                   fornecedor: { type: Type.STRING, description: "Supplier/Manufacturer/Distributor" },
                   condPgto: { type: Type.STRING, description: "Payment condition" },
                   status: { type: Type.STRING, description: "Status" },
-                  dataEntrega: { type: Type.STRING, description: "Delivery date" },
-                  cotacao: { type: Type.STRING, description: "Order code / cotacao number" }
+                  dataEntrega: { type: Type.STRING, description: "Order or delivery date" },
+                  cotacao: { type: Type.STRING, description: "Order code / cotacao number" },
+                  observacao: { type: Type.STRING, description: "Observations or discount notes" }
                 }
               },
               items: {
@@ -268,10 +294,12 @@ Seja 100% analítico e criterioso, garanta a separação precisa de cada CNPJ e 
                 items: {
                   type: Type.OBJECT,
                   properties: {
-                    ean: { type: Type.STRING, description: "EAN / Barcode" },
-                    quantity: { type: Type.INTEGER, description: "Quantity" },
-                    description: { type: Type.STRING, description: "Product description" },
-                    price: { type: Type.NUMBER, description: "Unit or purchase price" },
+                    code: { type: Type.STRING, description: "Internal client product code (Código column)" },
+                    ean: { type: Type.STRING, description: "Barcode EAN from Cód. Barra column (NOT Código or Cód. Prod. Fornecedor)" },
+                    supplierCode: { type: Type.STRING, description: "Supplier code (Cód. Prod. Fornecedor column)" },
+                    quantity: { type: Type.INTEGER, description: "Ordered quantity from Qtde column (NOT Estoq.)" },
+                    description: { type: Type.STRING, description: "Product description (Nome do produto)" },
+                    price: { type: Type.NUMBER, description: "Unit or purchase price (Preço column)" },
                     manufacturer: { type: Type.STRING, description: "Manufacturer/Fabricante" }
                   },
                   required: ["ean", "quantity"]
@@ -504,7 +532,7 @@ apiRouter.post("/gemini/search-image", async (req, res) => {
     Apenas o JSON, nada mais. Formato: ["url1", "url2", ...]`;
 
     const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
+      model: "gemini-4-hydrogen",
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -544,22 +572,47 @@ apiRouter.post("/product/update-image", async (req, res) => {
       return res.status(400).json({ error: "Identificador do produto ausente (id, ean ou description)." });
     }
 
+    const safeDecode = (val: string) => {
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    };
+
     let cleanUrl = String(imageUrl || "").trim();
-    if (cleanUrl) {
+    if (cleanUrl && !cleanUrl.startsWith('data:image/')) {
       cleanUrl = cleanUrl.replace(/^(https?:\/\/)+https?:\/\//i, 'https://');
-      if (cleanUrl.includes('_next/image') || cleanUrl.includes('/_ipx/')) {
-        const match = cleanUrl.match(/[?&](?:url|src)=([^&]+)/i);
+      if (cleanUrl.includes('_next/image') || cleanUrl.includes('/_ipx/') || cleanUrl.includes('/_image?')) {
+        const match = cleanUrl.match(/[?&](?:url|src|img)=([^&]+)/i);
         if (match && match[1]) {
-          cleanUrl = decodeURIComponent(match[1]);
+          cleanUrl = safeDecode(match[1]);
         }
       }
       if (cleanUrl.includes('google.') && (cleanUrl.includes('imgres') || cleanUrl.includes('/url?'))) {
         const match = cleanUrl.match(/[?&](?:imgurl|url|q)=(https?%3A%2F%2F[^&]+|https?:\/\/[^&]+)/i);
         if (match && match[1]) {
-          cleanUrl = decodeURIComponent(match[1]);
+          cleanUrl = safeDecode(match[1]);
         }
       }
+      if (cleanUrl.includes('bing.com') && (cleanUrl.includes('mediaurl=') || cleanUrl.includes('imgurl='))) {
+        const match = cleanUrl.match(/[?&](?:mediaurl|imgurl)=([^&]+)/i);
+        if (match && match[1]) {
+          cleanUrl = safeDecode(match[1]);
+        }
+      }
+      const driveMatch = cleanUrl.match(/(?:drive\.google\.com\/file\/d\/|drive\.google\.com\/open\?id=|docs\.google\.com\/uc\?(?:export=download&)?id=)([a-zA-Z0-9_-]+)/);
+      if (driveMatch && driveMatch[1]) {
+        cleanUrl = `https://lh3.googleusercontent.com/d/${driveMatch[1]}`;
+      }
     }
+
+    if (cleanUrl.length > 49000) {
+      return res.status(400).json({
+        error: "A URL ou imagem é muito grande para a célula da planilha (máximo 50.000 caracteres). Use o link direto da imagem."
+      });
+    }
+
     const sheets = await getSheetsClient();
 
     const normalizeStr = (str: string) => 
@@ -571,14 +624,32 @@ apiRouter.post("/product/update-image", async (req, res) => {
     const cleanTargetEan = cleanNum(ean);
     const cleanTargetDesc = normalizeStr(description);
 
+    // Resolve actual sheet tab names from spreadsheet metadata when available
+    let actualSheetNames: string[] = [];
+    try {
+      actualSheetNames = await getSpreadsheetSheetNames(sheets, spreadsheetId);
+    } catch (metaErr: any) {
+      console.warn('[update-image] Falha ao obter metadados das abas:', metaErr.message);
+    }
+
+    const resolveSheetName = (name: string): string => {
+      if (actualSheetNames.length === 0) return name;
+      const targetNorm = normalizeStr(name);
+      const exact = actualSheetNames.find(s => normalizeStr(s) === targetNorm);
+      return exact || name;
+    };
+
     // Prepare candidate sheet list prioritizing the one sent from client
     const candidateSheets: string[] = [];
     if (sheetName) {
-      candidateSheets.push(sheetName);
+      candidateSheets.push(resolveSheetName(sheetName));
     }
     ['Produtos', 'Ofertas', 'Lancamentos'].forEach(s => {
-      if (!candidateSheets.some(c => normalizeStr(c) === normalizeStr(s))) {
-        candidateSheets.push(s);
+      const resolved = resolveSheetName(s);
+      if (!candidateSheets.some(c => normalizeStr(c) === normalizeStr(resolved))) {
+        if (actualSheetNames.length === 0 || actualSheetNames.some(a => normalizeStr(a) === normalizeStr(resolved))) {
+          candidateSheets.push(resolved);
+        }
       }
     });
 
@@ -592,8 +663,22 @@ apiRouter.post("/product/update-image", async (req, res) => {
       return letter;
     };
 
+    const findColIdx = (headers: string[], exactNames: string[], partialNames: string[], excludes: string[] = []) => {
+      const normalizedHeaders = headers.map(h => normalizeStr(h));
+      for (const name of exactNames) {
+        const idx = normalizedHeaders.findIndex(h => h === name);
+        if (idx !== -1) return idx;
+      }
+      for (const part of partialNames) {
+        const idx = normalizedHeaders.findIndex(h => h.includes(part) && !excludes.some(ex => h.includes(ex)));
+        if (idx !== -1) return idx;
+      }
+      return -1;
+    };
+
     let updatedSheetsCount = 0;
     const updatedDetails: any[] = [];
+    const sheetErrors: string[] = [];
 
     for (const currentSheet of candidateSheets) {
       try {
@@ -606,25 +691,32 @@ apiRouter.post("/product/update-image", async (req, res) => {
         if (rows.length === 0) continue;
 
         const headers = rows[0];
-        const idIdx = headers.findIndex((h: string) => {
-          const normalizedH = normalizeStr(h);
-          return ["idproduto", "id", "codigo", "cod"].includes(normalizedH) || normalizedH.includes("id");
-        });
+        const idIdx = findColIdx(
+          headers,
+          ["idproduto", "id_produto", "id produto", "id", "codigo", "cod"],
+          ["idproduto", "id_produto", "codigo"],
+          ["validade", "unidade", "cidade", "liquido", "ean", "barras"]
+        );
 
-        const eanIdx = headers.findIndex((h: string) => {
-          const normalizedH = normalizeStr(h);
-          return ["ean", "barras", "gtin", "codigobarras"].includes(normalizedH) || normalizedH.includes("ean") || normalizedH.includes("barras");
-        });
+        const eanIdx = findColIdx(
+          headers,
+          ["ean", "ean13", "barras", "gtin", "codigobarras", "codigo de barras", "codigo barras", "codigo ean"],
+          ["ean", "barras", "gtin"]
+        );
 
-        const descIdx = headers.findIndex((h: string) => {
-          const normalizedH = normalizeStr(h);
-          return ["descricao", "desc", "nome", "produto"].includes(normalizedH) || normalizedH.includes("desc");
-        });
+        const descIdx = findColIdx(
+          headers,
+          ["descricao produto", "descricao", "desc", "nome", "produto", "nome produto"],
+          ["descricao", "nome produto"],
+          ["desconto", "desc tot", "%desc", "validade"]
+        );
 
-        const photoIdx = headers.findIndex((h: string) => {
-          const normalizedH = normalizeStr(h);
-          return ["foto", "imagem", "url", "photo", "link", "img"].includes(normalizedH) || normalizedH.includes("foto");
-        });
+        const photoIdx = findColIdx(
+          headers,
+          ["foto", "imagem", "url", "photo", "link", "img"],
+          ["foto", "imagem"],
+          ["validade"]
+        );
 
         // Find all rows matching ID, EAN, or Description
         const matchingRowIndices: number[] = [];
@@ -690,22 +782,35 @@ apiRouter.post("/product/update-image", async (req, res) => {
           updatedSheetsCount++;
         }
       } catch (sheetErr: any) {
-        console.warn(`[update-image] Aba "${currentSheet}" não acessível ou com erro:`, sheetErr.message);
+        const msg = sheetErr?.response?.data?.error?.message || sheetErr.message || String(sheetErr);
+        console.warn(`[update-image] Aba "${currentSheet}" não acessível ou com erro:`, msg);
+        sheetErrors.push(`${currentSheet}: ${msg}`);
       }
     }
 
     // Invalidate data caches for this spreadsheet so UI gets immediate fresh data
-    Object.keys(dataCache).forEach(k => {
-      if (k.startsWith(spreadsheetId)) {
-        delete dataCache[k];
-      }
-    });
+    invalidateSheetCache(spreadsheetId);
 
-    console.log(`[update-image] Imagem atualizada para o produto ${id || ean || description} em ${updatedDetails.length} linha(s) das abas.`);
+    if (updatedDetails.length === 0 && sheetErrors.length > 0) {
+      return res.status(500).json({
+        success: false,
+        error: `Erro ao acessar/editar planilha: ${sheetErrors[0]}`
+      });
+    }
+
+    if (updatedDetails.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: `Produto ${id || ean || description} não encontrado nas abas da planilha.`
+      });
+    }
+
+    console.log(`[update-image] Imagem atualizada para o produto ${id || ean || description} em ${updatedDetails.length} linha(s) (${updatedSheetsCount} aba(s)).`);
     res.json({ success: true, updatedCount: updatedDetails.length, details: updatedDetails });
   } catch (error: any) {
-    console.error("Error updating image in Sheets:", error);
-    res.status(500).json({ error: error.message || String(error) });
+    const detailedErr = error?.response?.data?.error?.message || error.message || String(error);
+    console.error("Error updating image in Sheets:", detailedErr);
+    res.status(500).json({ error: detailedErr });
   }
 });
 
@@ -1555,15 +1660,59 @@ apiRouter.post("/catalog/update", async (req, res) => {
       return res.status(404).json({ error: "Nenhuma das planilhas de produtos (Produtos/Ofertas/Lancamentos) foi encontrada." });
     }
 
-    // Common indices for all sheets (A to G)
-    const idIdx = 0;
-    const eanIdx = 1;
-    const descIdx = 2;
-    const stockIdx = 3;
-    const priceIdx = 4;
-    const discIdx = 5;
-    const finalIdx = 6;
-    const validIdx = 7;
+    // Helper to resolve actual column indices per sheet dynamically (supports CX EMB in Col D, etc.)
+    const resolveSheetCols = (sheetName: string) => {
+      const headers = sheetData[sheetName]?.headers || [];
+      const norm = headers.map((h: any) =>
+        String(h || "").trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      );
+      const findCol = (terms: string[], excludes: string[] = []): number => {
+        const isExcl = (h: string) => excludes.some(ex => h.includes(ex));
+        for (const t of terms) {
+          const idx = norm.findIndex((h: string) => h === t && !isExcl(h));
+          if (idx !== -1) return idx;
+        }
+        for (const t of terms) {
+          const idx = norm.findIndex((h: string) => h.includes(t) && !isExcl(h));
+          if (idx !== -1) return idx;
+        }
+        return -1;
+      };
+
+      const hasCxEmb = norm.some((h: string) => h.includes("cx") || h.includes("emb") || h.includes("caixa"));
+      const shift = hasCxEmb ? 1 : 0;
+
+      const sId = findCol(["idproduto", "id_produto", "id produto", "id", "codigo", "cod"], ["ean", "barras", "desc"]);
+      const sEan = findCol(["codigo barras", "codigo de barras", "ean", "gtin", "barras"]);
+      const sDesc = findCol(["descricao produto", "descricao", "produto", "nome"], ["desconto", "validade"]);
+      const sStock = findCol(["estoque", "saldo", "qtd", "stock"]);
+      const sPrice = findCol(["preco venda", "preco de venda", "preco tabela", "pv", "preco"], ["final", "desconto", "liq"]);
+      const sDisc = findCol(["desconto", "%desc", "desc"], ["descricao", "validade"]);
+      const sFinal = findCol(["preco final", "pf", "liquido", "valor final"]);
+      const sValid = findCol(["validade", "expira"]);
+      const sCat = findCol(["status", "categoria", "grupo"]);
+      const sFab = findCol(["fabricante", "industria", "marca"]);
+      const sCxEmb = findCol(["cx emb", "cx. emb.", "cx_emb", "cxemb", "embalagem", "caixa"], ["estoque"]);
+
+      return {
+        idIdx: sId !== -1 ? sId : 0,
+        eanIdx: sEan !== -1 ? sEan : 1,
+        descIdx: sDesc !== -1 ? sDesc : 2,
+        stockIdx: sStock !== -1 ? sStock : 3 + shift,
+        priceIdx: sPrice !== -1 ? sPrice : 4 + shift,
+        discIdx: sDisc !== -1 ? sDisc : 5 + shift,
+        finalIdx: sFinal !== -1 ? sFinal : 6 + shift,
+        validIdx: sValid,
+        catIdx: sCat !== -1 ? sCat : 7 + shift,
+        fabIdx: sFab !== -1 ? sFab : 8 + shift,
+        cxEmbIdx: sCxEmb
+      };
+    };
+
+    const prodCols = resolveSheetCols(sheetData["Produtos"] ? "Produtos" : Object.keys(sheetData)[0]);
+    const idIdx = prodCols.idIdx;
+    const eanIdx = prodCols.eanIdx;
+    const descIdx = prodCols.descIdx;
     
     // Process the uploaded data
     const mapping = INDUSTRY_MAPPINGS[industria.toUpperCase()] || INDUSTRY_MAPPINGS['UNILEVER'];
@@ -1687,8 +1836,8 @@ apiRouter.post("/catalog/update", async (req, res) => {
     
     Object.keys(sheetData).forEach(sheetName => {
       const sheet = sheetData[sheetName];
-      const headers = sheet.headers || [];
-      const sheetFabColIdx = headers.findIndex((h: any) => String(h || "").toLowerCase().includes("fabricante"));
+      const cols = resolveSheetCols(sheetName);
+      const sheetFabColIdx = cols.fabIdx;
       
       sheet.rows.slice(1).forEach(row => {
         let belongsToIndustry = false;
@@ -1699,8 +1848,8 @@ apiRouter.post("/catalog/update", async (req, res) => {
         }
         
         if (!belongsToIndustry) {
-          const id = String(row[idIdx] || "").trim();
-          const rawEan = String(row[eanIdx] || "").trim().replace(/^'/, '');
+          const id = String(row[cols.idIdx] || "").trim();
+          const rawEan = String(row[cols.eanIdx] || "").trim().replace(/^'/, '');
           const ean = normalizeEAN(rawEan);
           
           if ((id && targetIndustryIdsAndEans.has(id)) || (ean && targetIndustryIdsAndEans.has(ean))) {
@@ -1709,10 +1858,10 @@ apiRouter.post("/catalog/update", async (req, res) => {
         }
         
         if (belongsToIndustry) {
-          const id = String(row[idIdx] || "").trim();
-          const rawEan = String(row[eanIdx] || "").trim().replace(/^'/, '');
+          const id = String(row[cols.idIdx] || "").trim();
+          const rawEan = String(row[cols.eanIdx] || "").trim().replace(/^'/, '');
           const ean = normalizeEAN(rawEan);
-          const desc = String(row[descIdx] || "").trim();
+          const desc = String(row[cols.descIdx] || "").trim();
           
           const label = [
             desc ? `"${desc}"` : "",
@@ -1724,14 +1873,14 @@ apiRouter.post("/catalog/update", async (req, res) => {
             clearedProductIdsAndEans.add(label);
           }
 
-          while (row.length <= Math.max(stockIdx, priceIdx, discIdx, finalIdx)) {
+          while (row.length <= Math.max(cols.stockIdx, cols.priceIdx, cols.discIdx, cols.finalIdx)) {
             row.push("");
           }
           
-          row[stockIdx] = "";
-          row[priceIdx] = "";
-          row[discIdx] = "";
-          row[finalIdx] = "";
+          row[cols.stockIdx] = "";
+          row[cols.priceIdx] = "";
+          row[cols.discIdx] = "";
+          row[cols.finalIdx] = "";
           clearedCountTotal++;
         }
       });
@@ -2039,14 +2188,23 @@ apiRouter.post("/catalog/update", async (req, res) => {
             }
           }
 
-          updateVal(idIdx, finalId);
-          updateVal(eanIdx, finalEan);
-          updateVal(descIdx, finalDesc);
-          updateVal(stockIdx, finalStock);
-          updateVal(priceIdx, formatBrazilian(finalPriceVal));
-          updateVal(discIdx, formatBrazilian(finalDiscountVal, true));
-          updateVal(finalIdx, formatBrazilian(finalPriceFinalVal));
-          updateVal(validIdx, newValid);
+          const entryCols = resolveSheetCols(entry.sheetName);
+          while (row.length <= Math.max(entryCols.stockIdx, entryCols.priceIdx, entryCols.discIdx, entryCols.finalIdx)) {
+            row.push("");
+          }
+
+          updateVal(entryCols.idIdx, finalId);
+          updateVal(entryCols.eanIdx, finalEan);
+          updateVal(entryCols.descIdx, finalDesc);
+          updateVal(entryCols.stockIdx, finalStock);
+          updateVal(entryCols.priceIdx, formatBrazilian(finalPriceVal));
+          updateVal(entryCols.discIdx, formatBrazilian(finalDiscountVal, true));
+          updateVal(entryCols.finalIdx, formatBrazilian(finalPriceFinalVal));
+
+          // Only update Validade column if target sheet actually has a Validade/Expira header (never overwrite Status/Categoria or CX EMB)
+          if (entryCols.validIdx !== -1) {
+            updateVal(entryCols.validIdx, newValid);
+          }
         });
         updatedCount++;
         updatedProductsLog.push(`${newDesc || "Sem Descrição"} (ID: ${newId || '-'}) → Est: ${newStock || '0'} | Preço: R$ ${formatBrazilian(newPrice)} | Desc: ${formatBrazilian(newDiscount, true)} | Final: R$ ${formatBrazilian(newFinal)}`);
@@ -2089,23 +2247,7 @@ apiRouter.post("/catalog/update", async (req, res) => {
         const finalNewStock = (!newStock || newStock === "" || newStock === "0") ? "100" : newStock;
 
         // Dynamically locate column indices if headers exist
-        let pIdIdx = 0, pEanIdx = 1, pDescIdx = 2, pStockIdx = 3, pPriceIdx = 4, pDiscIdx = 5, pFinalIdx = 6, pValidIdx = 7, pCatIdx = 8, pFabIdx = 9;
-
-        if (headers && headers.length > 0) {
-          const normProdHeaders = headers.map(h => String(h || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""));
-          const findIdx = (terms: string[]) => normProdHeaders.findIndex(h => terms.some(t => h.includes(t)));
-          
-          const idxId = findIdx(["id", "codigo", "cod"]); if (idxId !== -1) pIdIdx = idxId;
-          const idxEan = findIdx(["ean", "gtin", "barras"]); if (idxEan !== -1) pEanIdx = idxEan;
-          const idxDesc = findIdx(["descri", "nome", "produto"]); if (idxDesc !== -1) pDescIdx = idxDesc;
-          const idxStock = findIdx(["estoque", "saldo", "qtd", "stock"]); if (idxStock !== -1) pStockIdx = idxStock;
-          const idxPrice = findIdx(["preco venda", "pv", "preco", "tabela", "unitario"]); if (idxPrice !== -1) pPriceIdx = idxPrice;
-          const idxDisc = findIdx(["desconto", "desc"]); if (idxDisc !== -1) pDiscIdx = idxDisc;
-          const idxFinal = findIdx(["preco final", "pf", "liquido"]); if (idxFinal !== -1) pFinalIdx = idxFinal;
-          const idxValid = findIdx(["validade", "expira"]); if (idxValid !== -1) pValidIdx = idxValid;
-          const idxCat = findIdx(["categoria", "grupo"]); if (idxCat !== -1) pCatIdx = idxCat;
-          const idxFab = findIdx(["fabricante", "industria", "marca"]); if (idxFab !== -1) pFabIdx = idxFab;
-        }
+        let pIdIdx = prodCols.idIdx, pEanIdx = prodCols.eanIdx, pDescIdx = prodCols.descIdx, pStockIdx = prodCols.stockIdx, pPriceIdx = prodCols.priceIdx, pDiscIdx = prodCols.discIdx, pFinalIdx = prodCols.finalIdx, pValidIdx = prodCols.validIdx, pCatIdx = prodCols.catIdx, pFabIdx = prodCols.fabIdx;
 
         newRow[pIdIdx] = newId;
         newRow[pEanIdx] = newEan;
@@ -2128,7 +2270,7 @@ apiRouter.post("/catalog/update", async (req, res) => {
           const offerRowLength = Math.max(offerHeaders.length, 10);
           const newOfferRow = new Array(offerRowLength).fill("");
 
-          let oIdIdx = pIdIdx, oEanIdx = pEanIdx, oDescIdx = pDescIdx, oStockIdx = pStockIdx, oPriceIdx = pPriceIdx, oDiscIdx = pDiscIdx, oFinalIdx = pFinalIdx, oValidIdx = pValidIdx, oCatIdx = pCatIdx, oFabIdx = pFabIdx;
+          let oIdIdx = pIdIdx, oEanIdx = pEanIdx, oDescIdx = pDescIdx, oStockIdx = pStockIdx, oPriceIdx = pPriceIdx, oDiscIdx = pDiscIdx, oFinalIdx = pFinalIdx, oValidIdx = -1, oCatIdx = pCatIdx, oFabIdx = pFabIdx;
           if (offerHeaders && offerHeaders.length > 0) {
             const normOfferHeaders = offerHeaders.map(h => String(h || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""));
             const findIdx = (terms: string[]) => normOfferHeaders.findIndex(h => terms.some(t => h.includes(t)));
@@ -2141,7 +2283,7 @@ apiRouter.post("/catalog/update", async (req, res) => {
             const idxDisc = findIdx(["desconto", "desc"]); if (idxDisc !== -1) oDiscIdx = idxDisc;
             const idxFinal = findIdx(["preco final", "pf", "liquido"]); if (idxFinal !== -1) oFinalIdx = idxFinal;
             const idxValid = findIdx(["validade", "expira"]); if (idxValid !== -1) oValidIdx = idxValid;
-            const idxCat = findIdx(["categoria", "grupo"]); if (idxCat !== -1) oCatIdx = idxCat;
+            const idxCat = findIdx(["categoria", "grupo", "status"]); if (idxCat !== -1) oCatIdx = idxCat;
             const idxFab = findIdx(["fabricante", "industria", "marca"]); if (idxFab !== -1) oFabIdx = idxFab;
           }
 
@@ -2174,9 +2316,9 @@ apiRouter.post("/catalog/update", async (req, res) => {
     // Post-processing for Ofertas sheet to default unmatched target industry products to "1"
     let defaultedUnmatchedOffersCount = 0;
     if (sheetData["Ofertas"]) {
-      const offersHeaders = sheetData["Ofertas"].headers || [];
+      const offerCols = resolveSheetCols("Ofertas");
       const offersRows = sheetData["Ofertas"].rows;
-      const offersFabColIdx = offersHeaders.findIndex((h: any) => String(h || "").toLowerCase().includes("fabricante"));
+      const offersFabColIdx = offerCols.fabIdx;
       
       offersRows.slice(1).forEach(row => {
         let belongsToIndustry = false;
@@ -2186,8 +2328,8 @@ apiRouter.post("/catalog/update", async (req, res) => {
         }
         
         if (!belongsToIndustry) {
-          const id = String(row[idIdx] || "").trim();
-          const rawEan = String(row[eanIdx] || "").trim().replace(/^'/, '');
+          const id = String(row[offerCols.idIdx] || "").trim();
+          const rawEan = String(row[offerCols.eanIdx] || "").trim().replace(/^'/, '');
           const ean = normalizeEAN(rawEan);
           if ((id && targetIndustryIdsAndEans.has(id)) || (ean && targetIndustryIdsAndEans.has(ean))) {
             belongsToIndustry = true;
@@ -2195,25 +2337,25 @@ apiRouter.post("/catalog/update", async (req, res) => {
         }
         
         if (belongsToIndustry) {
-          while (row.length <= Math.max(stockIdx, priceIdx, discIdx, finalIdx)) {
+          while (row.length <= Math.max(offerCols.stockIdx, offerCols.priceIdx, offerCols.discIdx, offerCols.finalIdx)) {
             row.push("");
           }
           
           let wasDefaulted = false;
-          if (!row[stockIdx] || String(row[stockIdx]).trim() === "") {
-            row[stockIdx] = "1";
+          if (!row[offerCols.stockIdx] || String(row[offerCols.stockIdx]).trim() === "") {
+            row[offerCols.stockIdx] = "1";
             wasDefaulted = true;
           }
-          if (!row[priceIdx] || String(row[priceIdx]).trim() === "") {
-            row[priceIdx] = formatBrazilian(1);
+          if (!row[offerCols.priceIdx] || String(row[offerCols.priceIdx]).trim() === "") {
+            row[offerCols.priceIdx] = formatBrazilian(1);
             wasDefaulted = true;
           }
-          if (!row[discIdx] || String(row[discIdx]).trim() === "") {
-            row[discIdx] = formatBrazilian(1, true);
+          if (!row[offerCols.discIdx] || String(row[offerCols.discIdx]).trim() === "") {
+            row[offerCols.discIdx] = formatBrazilian(1, true);
             wasDefaulted = true;
           }
-          if (!row[finalIdx] || String(row[finalIdx]).trim() === "") {
-            row[finalIdx] = formatBrazilian(1);
+          if (!row[offerCols.finalIdx] || String(row[offerCols.finalIdx]).trim() === "") {
+            row[offerCols.finalIdx] = formatBrazilian(1);
             wasDefaulted = true;
           }
           if (wasDefaulted) {
@@ -2225,12 +2367,13 @@ apiRouter.post("/catalog/update", async (req, res) => {
 
     let removedOffersCount = 0;
     if (sheetData["Ofertas"]) {
+      const offerCols = resolveSheetCols("Ofertas");
       const originalRows = sheetData["Ofertas"].rows;
       const filteredRows = [
         originalRows[0],
         ...originalRows.slice(1).filter(row => {
-          const id = String(row[idIdx] || "").trim();
-          const rawEan = String(row[eanIdx] || "").trim().replace(/^'/, '');
+          const id = String(row[offerCols.idIdx] || "").trim();
+          const rawEan = String(row[offerCols.eanIdx] || "").trim().replace(/^'/, '');
           const ean = normalizeEAN(rawEan);
           
           const shouldRemove = (id && idsToRemoveFromOfertas.has(id)) || (ean && eansToRemoveFromOfertas.has(ean));
@@ -2415,42 +2558,47 @@ app.use([apiPath, "/api"], apiRouter);
 // Timestamp of current server startup
 const SERVER_START_TIME = Date.now();
 
+function readCurrentVersionMetadata(): { version: string; buildTime: number } {
+  const isProd = process.env.NODE_ENV === "production";
+  const distPath = path.join(process.cwd(), 'dist', 'version.json');
+  const pubPath = path.join(process.cwd(), 'public', 'version.json');
+
+  let version = "2.5.13";
+  let buildTime = 0;
+
+  // In production, dist/version.json matches the compiled bundle; in dev, public/version.json reflects the active dev build
+  const primaryPath = isProd ? distPath : pubPath;
+  const fallbackPath = isProd ? pubPath : distPath;
+
+  for (const candidate of [primaryPath, fallbackPath]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const data = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+        if (data?.buildTime && Number(data.buildTime) > 0) {
+          buildTime = Number(data.buildTime);
+          if (data.version) version = String(data.version);
+          break;
+        }
+      }
+    } catch (_) {}
+  }
+
+  const effectiveBuildTime = buildTime > 0 ? (isProd ? buildTime : Math.max(buildTime, SERVER_START_TIME)) : SERVER_START_TIME;
+  return { version, buildTime: effectiveBuildTime };
+}
+
 // Version endpoint for auto-update notifications
 apiRouter.get("/version", (req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
 
-  let distBuildTime = 0;
-  let version = "2.5.1";
-  try {
-    const pubPath = path.join(process.cwd(), 'public', 'version.json');
-    if (fs.existsSync(pubPath)) {
-      const pubData = JSON.parse(fs.readFileSync(pubPath, 'utf8'));
-      if (pubData.buildTime) {
-        distBuildTime = pubData.buildTime;
-      }
-      if (pubData.version) version = pubData.version;
-    }
-  } catch (_) {}
-
-  try {
-    const vPath = path.join(process.cwd(), 'dist', 'version.json');
-    if (fs.existsSync(vPath)) {
-      const vData = JSON.parse(fs.readFileSync(vPath, 'utf8'));
-      if (vData.buildTime && vData.buildTime > distBuildTime) {
-        distBuildTime = vData.buildTime;
-      }
-      if (vData.version) version = vData.version;
-    }
-  } catch (_) {}
-
-  const effectiveBuildTime = distBuildTime > 0 ? distBuildTime : SERVER_START_TIME;
+  const { version, buildTime } = readCurrentVersionMetadata();
 
   res.json({
     version,
-    buildTime: effectiveBuildTime,
-    buildHash: `hbn1_${effectiveBuildTime}`,
+    buildTime,
+    buildHash: `hbn1_${buildTime}`,
     serverStartTime: SERVER_START_TIME,
     timestamp: Date.now()
   });
@@ -2463,33 +2611,11 @@ app.get("/version.json", (req, res) => {
   res.setHeader('Expires', '0');
   res.setHeader('Content-Type', 'application/json');
 
-  let distBuildTime = 0;
-  let version = "2.5.1";
-  try {
-    const pubPath = path.join(process.cwd(), 'public', 'version.json');
-    if (fs.existsSync(pubPath)) {
-      const pubData = JSON.parse(fs.readFileSync(pubPath, 'utf8'));
-      distBuildTime = pubData.buildTime || 0;
-      if (pubData.version) version = pubData.version;
-    }
-  } catch (_) {}
-
-  try {
-    const vPath = path.join(process.cwd(), 'dist', 'version.json');
-    if (fs.existsSync(vPath)) {
-      const vData = JSON.parse(fs.readFileSync(vPath, 'utf8'));
-      if (vData.buildTime && vData.buildTime > distBuildTime) {
-        distBuildTime = vData.buildTime;
-      }
-      if (vData.version) version = vData.version;
-    }
-  } catch (_) {}
-
-  const effectiveBuildTime = distBuildTime > 0 ? distBuildTime : SERVER_START_TIME;
+  const { version, buildTime } = readCurrentVersionMetadata();
   res.json({
     version,
-    buildTime: effectiveBuildTime,
-    builtAt: new Date(effectiveBuildTime).toISOString()
+    buildTime,
+    builtAt: new Date(buildTime).toISOString()
   });
 });
 
@@ -2540,6 +2666,15 @@ export async function startServer() {
 
   if (!isProd && !isServerless) {
     try {
+      app.use((req, res, next) => {
+        if (req.method === 'GET' && (req.path === '/' || req.path.endsWith('.html') || !path.extname(req.path) || req.path.endsWith('version.json') || req.path.endsWith('sw.js'))) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+          res.setHeader('Pragma', 'no-cache');
+          res.setHeader('Expires', '0');
+          res.setHeader('Surrogate-Control', 'no-store');
+        }
+        next();
+      });
       const { createServer } = await import("vite");
       const vite = await createServer({
         server: { middlewareMode: true },
@@ -2551,11 +2686,13 @@ export async function startServer() {
       console.error("Vite middleware failed to load:", e);
     }
   } else if (!isServerless) {
-    const distPath = path.join(process.cwd(), 'dist');
+    const distPath = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'))
+      ? path.join(process.cwd(), 'dist')
+      : process.cwd();
     
     // Prevent browser and proxy caching of HTML and version files
     app.use((req, res, next) => {
-      if (req.method === 'GET' && (req.path === '/' || req.path.endsWith('.html') || !path.extname(req.path) || req.path.endsWith('version.json'))) {
+      if (req.method === 'GET' && (req.path === '/' || req.path.endsWith('.html') || !path.extname(req.path) || req.path.endsWith('version.json') || req.path.endsWith('sw.js') || req.path.endsWith('manifest.webmanifest'))) {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         res.setHeader('Pragma', 'no-cache');
         res.setHeader('Expires', '0');

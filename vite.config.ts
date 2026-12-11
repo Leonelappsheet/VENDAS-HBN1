@@ -10,17 +10,18 @@ export default defineConfig(({mode}) => {
   const env = loadEnv(mode, '.', '');
   const isGasBuild = process.env.BUILD_GAS === 'true';
 
-  let buildTimestamp = Date.now();
-  const APP_VERSION = '2.5.1';
-  try {
-    const existingVersionPath = path.resolve(__dirname, 'public/version.json');
-    if (fs.existsSync(existingVersionPath)) {
-      const existing = JSON.parse(fs.readFileSync(existingVersionPath, 'utf8'));
-      if (existing.buildTime && mode === 'development') {
-        buildTimestamp = existing.buildTime;
-      }
-    }
-  } catch (_) {}
+  const isProdBuild = mode === 'production';
+  if (!isProdBuild && !process.env.__HBN1_DEV_BUILD_TIME) {
+    process.env.__HBN1_DEV_BUILD_TIME = String(Date.now());
+  }
+  const buildTimestamp = isProdBuild ? Date.now() : Number(process.env.__HBN1_DEV_BUILD_TIME);
+  const APP_VERSION = '2.5.13';
+
+  const versionPayload = {
+    version: APP_VERSION,
+    buildTime: buildTimestamp,
+    builtAt: new Date(buildTimestamp).toISOString()
+  };
 
   return {
     plugins: [
@@ -28,18 +29,22 @@ export default defineConfig(({mode}) => {
       tailwindcss(),
       {
         name: 'generate-version-json',
+        configureServer() {
+          try {
+            fs.writeFileSync(path.resolve(__dirname, 'public/version.json'), JSON.stringify(versionPayload, null, 2));
+          } catch (_) {}
+        },
         buildStart() {
           try {
-            const v = {
-              version: APP_VERSION,
-              buildTime: buildTimestamp,
-              builtAt: new Date(buildTimestamp).toISOString()
-            };
-            fs.writeFileSync(path.resolve(__dirname, 'public/version.json'), JSON.stringify(v, null, 2));
+            fs.writeFileSync(path.resolve(__dirname, 'public/version.json'), JSON.stringify(versionPayload, null, 2));
+          } catch (_) {}
+        },
+        closeBundle() {
+          if (!isProdBuild) return;
+          try {
             const distDir = path.resolve(__dirname, 'dist');
-            if (fs.existsSync(distDir)) {
-              fs.writeFileSync(path.resolve(distDir, 'version.json'), JSON.stringify(v, null, 2));
-            }
+            fs.mkdirSync(distDir, { recursive: true });
+            fs.writeFileSync(path.resolve(distDir, 'version.json'), JSON.stringify(versionPayload, null, 2));
           } catch (_) {}
         }
       },
@@ -64,10 +69,26 @@ export default defineConfig(({mode}) => {
           workbox: {
             maximumFileSizeToCacheInBytes: 6000000,
             cleanupOutdatedCaches: true,
-            navigateFallbackDenylist: [/^\/api/, /^\/version\.json/],
+            skipWaiting: true,
+            clientsClaim: true,
+            globPatterns: ['**/*.{js,css,svg,png,ico,woff2}'],
+            globIgnores: ['**/assets/aistudio/**', '**/version.json'],
+            navigateFallback: null,
             runtimeCaching: [
               {
-                urlPattern: ({ url }) => url.pathname.startsWith('/api') || url.pathname.endsWith('/version.json'),
+                urlPattern: ({ request }) => request.mode === 'navigate',
+                handler: 'NetworkFirst',
+                options: {
+                  cacheName: 'pages-cache',
+                  networkTimeoutSeconds: 4,
+                  expiration: {
+                    maxEntries: 5,
+                    maxAgeSeconds: 60
+                  }
+                }
+              },
+              {
+                urlPattern: ({ url }) => url.pathname.startsWith('/api') || url.pathname.endsWith('/version.json') || url.pathname.endsWith('/sw.js'),
                 handler: 'NetworkOnly'
               }
             ]

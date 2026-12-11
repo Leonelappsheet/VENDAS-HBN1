@@ -3,9 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { dataService } from '../services/dataService';
 import { Client } from '../types';
-import { Search, LogOut, LayoutDashboard, FileUp, MapPin, User, Moon, Sun, ChevronRight, Store, Calendar, Settings, Lock, Eye, EyeOff, Navigation, ShoppingCart, RefreshCw, Camera, Phone, Mail, FileText, X, Plus } from 'lucide-react';
+import { Search, LogOut, LayoutDashboard, FileUp, MapPin, User, Moon, Sun, ChevronRight, Store, Calendar, Settings, Lock, Eye, EyeOff, Navigation, ShoppingCart, RefreshCw, Camera, Phone, Mail, FileText, X, Plus, Sparkles } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { cn } from '../lib/utils';
+import { applyHardAppUpdate } from '../utils/appUpdater';
 import { toast } from 'sonner';
 import { Visit } from '../types';
 import { getRegionalLabel } from '../constants/regionals';
@@ -19,7 +20,19 @@ export default function ClientSelection() {
   const [sheetCarts, setSheetCarts] = useState<any[]>([]);
   const [firestoreCarts, setFirestoreCarts] = useState<any[]>([]);
   const [firestoreCartsLoaded, setFirestoreCartsLoaded] = useState(false);
-  const [search, setSearch] = useState('');
+  const searchStorageKey = `VENDAS_client_search_${profile?.uid || 'default'}`;
+  const scrollStorageKey = `VENDAS_client_scroll_${profile?.uid || 'default'}`;
+
+  const [search, setSearch] = useState(() => {
+    try {
+      return sessionStorage.getItem(`VENDAS_client_search_${profile?.uid || 'default'}`) ??
+             localStorage.getItem(`VENDAS_client_search_${profile?.uid || 'default'}`) ??
+             '';
+    } catch {
+      return '';
+    }
+  });
+  const scrollRestoredRef = React.useRef(false);
   const [loading, setLoading] = useState(true);
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('VENDAS_dark') === '1');
   const [showProfile, setShowProfile] = useState(false);
@@ -91,6 +104,25 @@ export default function ClientSelection() {
     }
   }, [darkMode]);
 
+  // Keep search persisted across client entry and return
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(searchStorageKey, search);
+      localStorage.setItem(searchStorageKey, search);
+    } catch (_) {}
+  }, [search, searchStorageKey]);
+
+  // Save scroll position as user scrolls
+  useEffect(() => {
+    const handleScroll = () => {
+      try {
+        sessionStorage.setItem(scrollStorageKey, String(window.scrollY || 0));
+      } catch (_) {}
+    };
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, [scrollStorageKey]);
+
   const filteredClients = clients.filter(c => {
     if (!c) return false;
     const query = search.toLowerCase();
@@ -108,7 +140,27 @@ export default function ClientSelection() {
     );
   });
 
+  // Restore scroll position once clients finish loading
+  useEffect(() => {
+    if (!loading && !scrollRestoredRef.current && filteredClients.length > 0) {
+      scrollRestoredRef.current = true;
+      try {
+        const savedScroll = Number(sessionStorage.getItem(scrollStorageKey) || '0');
+        if (savedScroll > 0) {
+          requestAnimationFrame(() => {
+            window.scrollTo({ top: savedScroll, behavior: 'instant' as ScrollBehavior });
+          });
+        }
+      } catch (_) {}
+    }
+  }, [loading, filteredClients.length, scrollStorageKey]);
+
   const handleSelectClient = async (client: Client) => {
+    try {
+      sessionStorage.setItem(searchStorageKey, search);
+      localStorage.setItem(searchStorageKey, search);
+      sessionStorage.setItem(scrollStorageKey, String(window.scrollY || 0));
+    } catch (_) {}
     localStorage.setItem('selectedClient', JSON.stringify(client));
     await setSelectedClient(client);
     navigate('/catalog');
@@ -196,6 +248,19 @@ export default function ClientSelection() {
                 className="p-2 bg-white/15 rounded-full text-white transition-colors"
               >
                 {darkMode ? <Sun size={20} /> : <Moon size={20} />}
+              </motion.button>
+              <motion.button 
+                whileHover={{ scale: 1.05 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={async () => {
+                  toast.loading('Buscando e aplicando atualização...', { id: 'manual-app-update' });
+                  await applyHardAppUpdate();
+                }}
+                className="px-3 py-2 bg-gradient-to-r from-[#FF6B00] to-[#F06292] rounded-full text-white text-xs font-black uppercase tracking-wider flex items-center gap-1.5 shadow-md cursor-pointer"
+                title="Atualizar Versão do Aplicativo"
+              >
+                <Sparkles size={15} />
+                <span className="hidden sm:inline">Atualizar</span>
               </motion.button>
               <motion.button 
                 whileHover={{ scale: 1.1, backgroundColor: "rgba(255,255,255,0.3)" }}

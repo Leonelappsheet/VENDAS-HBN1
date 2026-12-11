@@ -41,7 +41,7 @@ export default function Login() {
   };
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen bg-brand-blue p-6 relative overflow-hidden">
+    <div className="flex flex-col items-center justify-center min-h-[100dvh] bg-brand-blue p-4 sm:p-6 relative overflow-hidden">
       {/* Decorative background stars or shapes */}
       <div className="absolute top-[-10%] right-[-10%] w-96 h-96 rounded-full bg-brand-orange/10 blur-3xl" />
       <div className="absolute bottom-[-10%] left-[-10%] w-96 h-96 rounded-full bg-brand-blue-light/30 blur-3xl" />
@@ -49,7 +49,7 @@ export default function Login() {
       <motion.div 
         initial={{ opacity: 0, scale: 0.9, y: 20 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
-        className="bg-white rounded-3xl p-8 w-full max-w-md shadow-2xl relative z-10 border border-slate-100"
+        className="bg-white rounded-3xl p-6 sm:p-8 w-full max-w-md shadow-2xl relative z-10 border border-slate-100"
       >
         <div className="text-center mb-8">
           {/* Nazaria-styled Star Emblem */}
@@ -72,6 +72,9 @@ export default function Login() {
             <label className="block text-xs font-bold text-slate-700 mb-1 ml-1 uppercase tracking-wider">Usuário ou CNPJ</label>
             <input
               type="text"
+              autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="Digite seu usuário ou CNPJ"
@@ -83,6 +86,7 @@ export default function Login() {
             <label className="block text-xs font-bold text-slate-700 mb-1 ml-1 uppercase tracking-wider">Senha</label>
             <input
               type="password"
+              autoComplete="current-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Digite sua senha"
@@ -109,15 +113,6 @@ export default function Login() {
               'Entrar'
             )}
           </button>
-
-          <div className="text-center pt-2">
-            <a 
-              href="/catalog" 
-              className="text-xs text-brand-orange hover:text-brand-orange-light font-bold hover:underline transition-all"
-            >
-              Ou ver catálogo de produtos diretamente &rarr;
-            </a>
-          </div>
         </form>
 
         <div className="mt-8 text-center text-[10px] text-slate-400 font-mono">

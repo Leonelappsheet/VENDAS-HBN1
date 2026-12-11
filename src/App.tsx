@@ -25,17 +25,14 @@ function PrivateRoute({ children }: { children: React.ReactNode }) {
     );
   }
 
-  const isCatalogPath = window.location.pathname.startsWith('/catalog');
   const isSharedLink = window.location.search.includes('ind=') || 
                        window.location.search.includes('industria=') ||
                        window.location.search.includes('cart=') || 
                        window.location.search.includes('shared=') ||
                        window.location.search.includes('lid=') ||
-                       window.location.search.includes('linkId=') ||
-                       window.location.search.includes('client=') ||
-                       window.location.search.includes('cliente=');
+                       window.location.search.includes('linkId=');
 
-  if (isCatalogPath || isSharedLink) {
+  if (isSharedLink) {
     return <>{children}</>;
   }
   

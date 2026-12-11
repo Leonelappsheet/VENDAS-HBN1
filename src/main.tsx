@@ -20,10 +20,20 @@ try {
     onRegistered(swRegistration) {
       console.log('SW Registered:', swRegistration);
       if (swRegistration) {
-        // Regularly check for Service Worker updates every 30 seconds
-        setInterval(() => {
+        (window as any).__swRegistration = swRegistration;
+        const triggerSwCheck = () => {
           swRegistration.update().catch(() => {});
-        }, 30 * 1000);
+        };
+        // Regularly check for Service Worker updates every 30 seconds
+        setInterval(triggerSwCheck, 30 * 1000);
+        // Immediately check when mobile/tablet resumes from background or BFCache
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') triggerSwCheck();
+        });
+        window.addEventListener('pageshow', (e) => {
+          if (e.persisted) triggerSwCheck();
+        });
+        window.addEventListener('online', triggerSwCheck);
       }
     },
     onRegisterError(error) {
@@ -32,6 +42,17 @@ try {
   });
 
   (window as any).__updateSW = updateSW;
+
+  if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
+    let swRefreshing = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (swRefreshing) return;
+      swRefreshing = true;
+      window.dispatchEvent(new CustomEvent('app-update-available', {
+        detail: { type: 'sw-update' }
+      }));
+    });
+  }
 } catch (e) {
   console.warn('PWA Registration skipped or failed:', e);
 }

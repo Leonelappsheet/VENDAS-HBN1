@@ -7,6 +7,7 @@ export interface Product {
   discount: number;
   finalPrice: number;
   category: string;
+  cxEmb?: string;
   manufacturer: string;
   photo: string;
   type: 'normal' | 'offer' | 'new';
@@ -37,6 +38,7 @@ export interface Order {
   id: string;
   date: string;
   clientId: string;
+  clientCnpj?: string;
   clientName: string;
   email: string;
   seller: string;

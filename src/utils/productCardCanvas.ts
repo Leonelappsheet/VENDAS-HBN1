@@ -312,20 +312,41 @@ export async function generateProductCardCanvas(
   ctx.font = '900 22px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
   textY = drawWrappedText(ctx, (product.description || 'PRODUTO').toUpperCase(), rightX, textY, 470, 28, 3);
 
-  // Brand
-  if (product.manufacturer) {
-    ctx.fillStyle = '#64748B';
-    ctx.font = '800 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-    ctx.fillText(`MARCA: ${product.manufacturer.toUpperCase()}`, rightX, textY + 6);
-    textY += 20;
-  }
+  // Brand, Category & CX EMB (side-by-side)
+  const cxEmbClean = product.cxEmb ? String(product.cxEmb).trim() : '';
+  const cxEmbLabel = cxEmbClean && cxEmbClean !== '0'
+    ? (/^\d+$/.test(cxEmbClean) ? `${cxEmbClean} UN` : cxEmbClean.toUpperCase())
+    : '';
 
-  // Category
-  if (product.category) {
-    ctx.fillStyle = '#EA580C';
-    ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-    ctx.fillText(`Categoria: ${product.category}`, rightX, textY + 4);
-    textY += 16;
+  if (product.manufacturer || product.category || cxEmbLabel) {
+    let curX = rightX;
+    const maxRightX = rightX + 470;
+    const drawChip = (text: string, color: string) => {
+      ctx.font = '800 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      const w = ctx.measureText(text).width;
+      if (curX > rightX && curX + w > maxRightX) {
+        textY += 18;
+        curX = rightX;
+      }
+      ctx.fillStyle = color;
+      ctx.fillText(text, curX, textY + 6);
+      curX += w + 10;
+    };
+
+    if (product.manufacturer) {
+      drawChip(`MARCA: ${product.manufacturer.toUpperCase()}`, '#64748B');
+    }
+
+    if (product.category) {
+      if (curX > rightX) drawChip('•', '#CBD5E1');
+      drawChip(`CATEGORIA: ${product.category.toUpperCase()}`, '#EA580C');
+    }
+
+    if (cxEmbLabel) {
+      if (curX > rightX) drawChip('•', '#CBD5E1');
+      drawChip(`CX EMB: ${cxEmbLabel}`, '#2563EB');
+    }
+    textY += 24;
   }
 
   // 5. Price Panel Box

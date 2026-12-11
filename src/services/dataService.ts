@@ -5,6 +5,7 @@ import {
   where, 
   doc, 
   getDoc, 
+  getDocsFromServer,
   setDoc, 
   addDoc, 
   updateDoc, 
@@ -19,7 +20,7 @@ import { Product, Client, Order, Favorite, Visit, OrderItem, BannerMessage } fro
 import axios from 'axios';
 import { toast } from 'sonner';
 import { getSpreadsheetId } from '../constants/regionals';
-import { normalizeEAN, parseFlexibleNumber, parseStockNumber } from '../lib/utils';
+import { normalizeEAN, parseFlexibleNumber, parseOrderDate, parseStockNumber } from '../lib/utils';
 import { FALLBACK_PRODUCTS } from '../data/fallbackProducts';
 
 export interface SharedLinkData {
@@ -506,11 +507,13 @@ export const dataService = {
           return null;
         }
 
-        // Sanitize product prices in cached array; invalidate if corrupt data with <= 0 price
-        if (Array.isArray(data)) {
-          let hasCorrupt = false;
+        // Sanitize product prices in cached array; only invalidate if the entire non-empty list has invalid/zero prices
+        if (Array.isArray(data) && data.length > 0) {
+          let productItemCount = 0;
+          let zeroPriceCount = 0;
           data.forEach((p: any) => {
             if (p && typeof p === 'object' && ('salePrice' in p || 'finalPrice' in p)) {
+              productItemCount++;
               let sale = Number(p.salePrice) || 0;
               let final = Number(p.finalPrice) || 0;
               let disc = Number(p.discount) || 0;
@@ -525,12 +528,12 @@ export const dataService = {
               p.finalPrice = final;
               p.discount = disc;
 
-              if (p.finalPrice <= 0 || p.salePrice <= 0) {
-                hasCorrupt = true;
+              if (p.finalPrice <= 0 && p.salePrice <= 0) {
+                zeroPriceCount++;
               }
             }
           });
-          if (hasCorrupt) {
+          if (productItemCount > 0 && zeroPriceCount === productItemCount) {
             localStorage.removeItem(`VENDAS_v6_cache_${key}`);
             return null;
           }
@@ -564,7 +567,7 @@ export const dataService = {
   // Products from Google Sheets
   async getProductsFromSheet(sheetName: string, type: 'normal' | 'offer' | 'new', forceRefresh: boolean = false) {
     const shouldBypassCache = forceRefresh || isSharedLinkActive();
-    const cacheKey = `products_${currentRegional}_${sheetName}`;
+    const cacheKey = `products_v5_${currentRegional}_${sheetName}`;
     const cachedData = shouldBypassCache ? null : (this.getCache(cacheKey) as Product[] | null);
 
     if (cachedData && Array.isArray(cachedData) && cachedData.length > 0) {
@@ -629,6 +632,8 @@ export const dataService = {
         id: getColKey(['IDProduto', 'ID_Produto', 'ID Produto', 'Codigo', 'Cod', 'Código', 'CODIGO', 'ID'], ['ean', 'desc']),
         stock: getColKey(['Estoque', 'Sald', 'Saldo', 'QTDE', 'Qtde', 'Quant', 'Quantidade', 'STOCK', 'DISPONIVEL', 'QTD DISP', 'QTD']),
         desc: getColKey(['Descrição Produto', 'Descricao Produto', 'Descrição', 'Descricao', 'Nome', 'Produto', 'PRODUTO', 'NOME', 'NOME PRODUTO'], ['desc tot', '%desc', 'desconto', 'validade']),
+        cxEmb: getColKey(['CX EMB', 'CX. EMB.', 'CX_EMB', 'CXEMB', 'Embalagem', 'EMB', 'Qtd Caixa', 'QTDE CX', 'Caixa Fechada', 'Caixa'], ['estoque', 'saldo']),
+        statusCat: getColKey(['Status', 'STATUS']),
         cat: getColKey(['Categoria', 'CATEGORIA', 'Grupo', 'Seção', 'Secao', 'Cat']),
         fab: getColKey(['Fabricante', 'FABRICANTE', 'Indústria', 'Industria', 'MARCA', 'FAB', 'Fornecedor']),
         photo: getColKey(['Foto', 'FOTO', 'Imagem', 'URL', 'Link', 'Photo', 'Img']),
@@ -661,7 +666,8 @@ export const dataService = {
                 kNorm.includes('desc') || kNorm.includes('nome') || kNorm.includes('produto') ||
                 kNorm.includes('estoque') || kNorm.includes('qtd') || kNorm.includes('sald') ||
                 kNorm.includes('validade') || kNorm.includes('foto') || kNorm.includes('marca') ||
-                kNorm.includes('categoria') || kNorm.includes('fabricante')) {
+                kNorm.includes('categoria') || kNorm.includes('fabricante') || kNorm.includes('status') ||
+                kNorm.includes('cx') || kNorm.includes('emb') || kNorm.includes('caixa')) {
               continue;
             }
             const val = parseFlexibleNumber(r[k]);
@@ -678,10 +684,11 @@ export const dataService = {
           const cleanEanStr = mappedKeys.ean ? String(r[mappedKeys.ean] || '') : '';
           const cleanIdStr = mappedKeys.id ? String(r[mappedKeys.id] || '') : '';
           const cleanStockStr = mappedKeys.stock ? String(r[mappedKeys.stock] || '') : '';
+          const cleanCxEmbStr = mappedKeys.cxEmb ? String(r[mappedKeys.cxEmb] || '') : '';
 
           for (const k of Object.keys(r)) {
             const rawValStr = String(r[k] || '').trim();
-            if (!rawValStr || rawValStr === cleanEanStr || rawValStr === cleanIdStr || rawValStr === cleanStockStr) {
+            if (!rawValStr || rawValStr === cleanEanStr || rawValStr === cleanIdStr || rawValStr === cleanStockStr || rawValStr === cleanCxEmbStr) {
               continue;
             }
             const val = parseFlexibleNumber(r[k]);
@@ -775,18 +782,34 @@ export const dataService = {
         const ean = r[mappedKeys.ean || ''] ? normalizeEAN(r[mappedKeys.ean || '']) : '';
         const idVal = r[mappedKeys.id || ''] || (i + 1);
         const stockVal = r[mappedKeys.stock || ''] || 0;
+        const rawStatusCat = mappedKeys.statusCat ? String(r[mappedKeys.statusCat] || '').trim() : '';
+        const rawCat = mappedKeys.cat ? String(r[mappedKeys.cat] || '').trim() : '';
+        const statusLower = rawStatusCat.toLowerCase();
+        const isGenericStatusFlag = !rawStatusCat || statusLower === 'ativo' || statusLower === 'inativo' || statusLower === 'disponivel' || statusLower === 'indisponivel';
+        const resolvedCategory = !isGenericStatusFlag
+          ? rawStatusCat
+          : (rawCat || rawStatusCat || 'Geral');
         
+        const rawCxEmb = mappedKeys.cxEmb ? String(r[mappedKeys.cxEmb] ?? '').trim() : '';
+        const cxEmbClean = rawCxEmb && rawCxEmb !== '0' && rawCxEmb !== '-' ? rawCxEmb : '';
+
+        const rawFab = String(r[mappedKeys.fab || ''] || '').trim();
+        const cleanFab = /^#n\/a$/i.test(rawFab) ? '' : rawFab;
+        const rawPhoto = String(r[mappedKeys.photo || ''] || '').trim();
+        const cleanPhoto = /^(https?:\/\/|data:image\/|\/)/i.test(rawPhoto) ? rawPhoto : '';
+
         const finalProduct = {
-          id: String(idVal),
+          id: String(idVal).trim(),
           ean: ean,
-          description: String(r[mappedKeys.desc || ''] || 'Produto'),
+          description: String(r[mappedKeys.desc || ''] || 'Produto').trim(),
           stock: parseStockNumber(stockVal),
           salePrice: salePrice,
           discount: isExpired ? 0 : dc,
           finalPrice: isExpired ? salePrice : finalPrice,
-          category: String(r[mappedKeys.cat || ''] || 'Geral'),
-          manufacturer: String(r[mappedKeys.fab || ''] || ''),
-          photo: String(r[mappedKeys.photo || ''] || ''),
+          category: resolvedCategory,
+          cxEmb: cxEmbClean,
+          manufacturer: cleanFab,
+          photo: cleanPhoto,
           type: type,
           discountExpiryDate: discountExpiryDate
         } as Product;
@@ -821,6 +844,25 @@ export const dataService = {
 
     const cleanStr = (s?: any) => s ? String(s).trim().toLowerCase() : '';
     const cleanNum = (s?: any) => s ? String(s).trim().replace(/\D/g, '').replace(/^0+/, '') : '';
+    const pickCategory = (...cats: Array<string | undefined | null>) => {
+      for (const c of cats) {
+        const cleaned = String(c || '').trim();
+        if (cleaned && cleaned.toLowerCase() !== 'geral') return cleaned;
+      }
+      return 'Geral';
+    };
+    const pickCxEmb = (...vals: Array<string | number | undefined | null>) => {
+      for (const v of vals) {
+        const cleaned = String(v ?? '').trim();
+        if (cleaned && cleaned !== '0' && cleaned !== '-') return cleaned;
+      }
+      return '';
+    };
+
+    const sanitizePhotoUrl = (val?: string | null) => {
+      const s = String(val || '').trim();
+      return /^(https?:\/\/|data:image\/|\/)/i.test(s) ? s : '';
+    };
 
     const findMatchingProduct = (target: Product, pool: Product[]): Product | undefined => {
       const tId = cleanStr(target.id);
@@ -828,8 +870,9 @@ export const dataService = {
       const tEan = cleanStr(target.ean);
       const tEanNum = cleanNum(target.ean);
       const tDesc = cleanStr(target.description);
+      const tMfg = cleanStr(target.manufacturer);
 
-      return pool.find(item => {
+      const isItemMatch = (item: Product) => {
         const itemId = cleanStr(item.id);
         const itemIdNum = cleanNum(item.id);
         const itemEan = cleanStr(item.ean);
@@ -840,7 +883,14 @@ export const dataService = {
         if (tEan && itemEan && (tEan === itemEan || (tEanNum && itemEanNum && tEanNum === itemEanNum))) return true;
         if (tDesc && itemDesc && tDesc.length > 5 && tDesc === itemDesc) return true;
         return false;
-      });
+      };
+
+      if (tMfg) {
+        const sameMfgMatch = pool.find(item => cleanStr(item.manufacturer) === tMfg && isItemMatch(item));
+        if (sameMfgMatch) return sameMfgMatch;
+      }
+
+      return pool.find(isItemMatch);
     };
 
     const [normal, offers, news] = await Promise.all([
@@ -849,12 +899,111 @@ export const dataService = {
       this.getProductsFromSheet('Lancamentos', 'new', shouldBypass)
     ]);
 
-    // 1. Base normal products from "Produtos" tab
-    const normalList: Product[] = [...normal];
+    // Canonicalize manufacturer names across all sheets (e.g. unify "DANONE" and "Danone" into "DANONE")
+    const mfgVariantCounts = new Map<string, Map<string, number>>();
+    const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+    [...normal, ...offers, ...news].forEach(p => {
+      const raw = String(p?.manufacturer || '').trim();
+      if (!raw || /^#n\/a$/i.test(raw) || dateRegex.test(raw)) return;
+      const norm = raw.toLowerCase();
+      if (!mfgVariantCounts.has(norm)) mfgVariantCounts.set(norm, new Map());
+      const counts = mfgVariantCounts.get(norm)!;
+      counts.set(raw, (counts.get(raw) || 0) + 1);
+    });
+    const canonicalMfgMap = new Map<string, string>();
+    mfgVariantCounts.forEach((counts, norm) => {
+      const best = Array.from(counts.entries()).sort((a, b) => {
+        if (b[1] !== a[1]) return b[1] - a[1];
+        const aUpper = a[0] === a[0].toUpperCase() ? 1 : 0;
+        const bUpper = b[0] === b[0].toUpperCase() ? 1 : 0;
+        return bUpper - aUpper;
+      })[0]?.[0];
+      if (best) canonicalMfgMap.set(norm, best);
+    });
+    const resolveCanonicalMfg = (raw?: string | null) => {
+      const cleaned = String(raw || '').trim();
+      if (!cleaned || /^#n\/a$/i.test(cleaned)) return '';
+      return canonicalMfgMap.get(cleaned.toLowerCase()) || cleaned;
+    };
+
+    const inferExpectedManufacturer = (desc?: string | null): string | null => {
+      const d = String(desc || '').toUpperCase();
+      if (!d) return null;
+      if (/(FRALDA\s+HUG|HUGGIES|\bHUG\b|INTIMUS|\bINTIM\b|PLENITUD|\bPLEN\b|\bPOISE\b|\bNEVE\b|\bKLEENEX\b)/.test(d)) {
+        return 'kimberly';
+      }
+      if (/(APTAMIL|APTANUTRI|DIASIP|FORTINI|INFATRINI|MILNUTRI|NEOCATE|NEOFORTE|NEOSPOON|NEO\s+ADVANCE|NUTRIDRINK|PREGOMIN|SOUVENAID|YOPRO|KETOCAL)/.test(d)) {
+        return 'danone';
+      }
+      if (/(\bOMRON\b|INALAD|NEBULIZ|NE-C|TERMOMETRO|UMIDIFICADOR|HUMID\s+AIR|ASPIRADOR\s+SECREC|MONITOR\s+DE\s+PRESSAO)/.test(d)) {
+        return 'omron';
+      }
+      if (/(\bJ&J\b|JOHNSON|BAND-?AID|CAREFREE|SEMPRE\s+LIVRE|LISTERINE|NEUTROGENA|SUNDOWN|MINESOL|TYLENOL|REACTINE|MYLANTA|DESITIN|COTONETE|\bREACH\b)/.test(d)) {
+        return 'kenvue';
+      }
+      if (/(\bDOVE\b|\bREXONA\b|\bLUX\b|\bAXE\b|\bCLEAR\b|\bSEDA\b|TRESEMME|VASENOL|CLOSE\s*UP)/.test(d)) {
+        return 'unilever';
+      }
+      return null;
+    };
+
+    const getIdentityKey = (p: Product): string => {
+      const idStr = String(p.id || '').trim();
+      const eanDigits = String(p.ean || '').replace(/\D/g, '');
+      const descLower = String(p.description || '').trim().toLowerCase();
+      if (idStr && idStr !== '0' && idStr !== 'undefined' && idStr !== 'null') {
+        return `id_${idStr}`;
+      }
+      if (eanDigits) return `ean_${eanDigits}`;
+      return `desc_${descLower}`;
+    };
+
+    const resolveDuplicatePair = (existing: Product, incoming: Product): Product => {
+      const expected = inferExpectedManufacturer(incoming.description || existing.description);
+      const existingMfg = cleanStr(existing.manufacturer);
+      const incomingMfg = cleanStr(incoming.manufacturer);
+
+      if (expected) {
+        const existingMatches = existingMfg.includes(expected);
+        const incomingMatches = incomingMfg.includes(expected);
+        // Replace completely without inheriting corrupted category/photo/manufacturer from the wrong brand row
+        if (incomingMatches && !existingMatches) {
+          return { ...incoming };
+        }
+        if (existingMatches && !incomingMatches) {
+          return existing;
+        }
+      }
+
+      return {
+        ...existing,
+        ...incoming,
+        category: pickCategory(incoming.category, existing.category),
+        cxEmb: pickCxEmb(incoming.cxEmb, existing.cxEmb),
+        photo: sanitizePhotoUrl(incoming.photo) || sanitizePhotoUrl(existing.photo),
+        manufacturer: resolveCanonicalMfg(incoming.manufacturer || existing.manufacturer)
+      };
+    };
+
+    // 1. Base normal products from "Produtos" tab, deduplicated by canonical ID/EAN preserving true brand ownership
+    const normalDedupMap = new Map<string, Product>();
+    normal.forEach(rawP => {
+      if (!rawP) return;
+      const p: Product = {
+        ...rawP,
+        manufacturer: resolveCanonicalMfg(rawP.manufacturer),
+        photo: sanitizePhotoUrl(rawP.photo)
+      };
+      const key = getIdentityKey(p);
+      const existing = normalDedupMap.get(key);
+      normalDedupMap.set(key, existing ? resolveDuplicatePair(existing, p) : p);
+    });
+    const normalList: Product[] = Array.from(normalDedupMap.values());
 
     // 2. Synchronize "Ofertas" by replicating updated data from "Produtos"
     const synchronizedOffers: Product[] = offers.map(off => {
-      const matchingNormal = findMatchingProduct(off, normalList);
+      const cleanOffMfg = resolveCanonicalMfg(off.manufacturer);
+      const matchingNormal = findMatchingProduct({ ...off, manufacturer: cleanOffMfg }, normalList);
       
       // Pull base price from Produtos tab as primary authority
       let baseSalePrice = matchingNormal && matchingNormal.salePrice > 0 
@@ -890,9 +1039,7 @@ export const dataService = {
         : (off.stock ?? 999);
 
       // Replicate photo from Produtos as single source of truth if available
-      const syncedPhoto = (matchingNormal?.photo && matchingNormal.photo.trim().length > 5)
-        ? matchingNormal.photo
-        : (off.photo || '');
+      const syncedPhoto = sanitizePhotoUrl(matchingNormal?.photo) || sanitizePhotoUrl(off.photo);
 
       const syncedDesc = (matchingNormal?.description && matchingNormal.description !== 'Produto')
         ? matchingNormal.description
@@ -907,8 +1054,9 @@ export const dataService = {
         discount: disc,
         type: 'offer',
         description: syncedDesc,
-        category: matchingNormal?.category || off.category,
-        manufacturer: matchingNormal?.manufacturer || off.manufacturer,
+        category: pickCategory(matchingNormal?.category, off.category),
+        cxEmb: pickCxEmb(matchingNormal?.cxEmb, off.cxEmb),
+        manufacturer: matchingNormal?.manufacturer || cleanOffMfg,
         photo: syncedPhoto,
         stock: syncedStock,
         discountExpiryDate: off.discountExpiryDate || matchingNormal?.discountExpiryDate
@@ -921,6 +1069,8 @@ export const dataService = {
           matchingNormal.finalPrice = syncedOffer.finalPrice;
         }
         matchingNormal.stock = syncedStock;
+        matchingNormal.category = pickCategory(matchingNormal.category, syncedOffer.category);
+        matchingNormal.cxEmb = pickCxEmb(matchingNormal.cxEmb, syncedOffer.cxEmb);
         if (syncedPhoto) matchingNormal.photo = syncedPhoto;
         if (syncedOffer.discountExpiryDate) matchingNormal.discountExpiryDate = syncedOffer.discountExpiryDate;
       }
@@ -930,11 +1080,12 @@ export const dataService = {
 
     // 3. Synchronize "Lancamentos" by replicating updated data from "Produtos"
     const synchronizedNews: Product[] = news.map(nw => {
-      const matchingNormal = findMatchingProduct(nw, normalList);
+      const cleanNwMfg = resolveCanonicalMfg(nw.manufacturer);
+      const matchingNormal = findMatchingProduct({ ...nw, manufacturer: cleanNwMfg }, normalList);
       const baseSalePrice = matchingNormal && matchingNormal.salePrice > 0 ? matchingNormal.salePrice : (nw.salePrice > 0 ? nw.salePrice : nw.finalPrice);
       const baseFinalPrice = matchingNormal && matchingNormal.finalPrice > 0 ? matchingNormal.finalPrice : (nw.finalPrice > 0 ? nw.finalPrice : baseSalePrice);
       const syncedStock = (matchingNormal?.stock !== undefined && matchingNormal.stock !== null) ? matchingNormal.stock : (nw.stock ?? 999);
-      const syncedPhoto = (matchingNormal?.photo && matchingNormal.photo.trim().length > 5) ? matchingNormal.photo : (nw.photo || '');
+      const syncedPhoto = sanitizePhotoUrl(matchingNormal?.photo) || sanitizePhotoUrl(nw.photo);
 
       return {
         ...nw,
@@ -945,50 +1096,119 @@ export const dataService = {
         discount: matchingNormal?.discount !== undefined ? matchingNormal.discount : nw.discount,
         type: 'new',
         description: (matchingNormal?.description && matchingNormal.description !== 'Produto') ? matchingNormal.description : nw.description,
-        category: matchingNormal?.category || nw.category,
-        manufacturer: matchingNormal?.manufacturer || nw.manufacturer,
+        category: pickCategory(matchingNormal?.category, nw.category),
+        cxEmb: pickCxEmb(matchingNormal?.cxEmb, nw.cxEmb),
+        manufacturer: matchingNormal?.manufacturer || cleanNwMfg,
         photo: syncedPhoto,
         stock: syncedStock,
         discountExpiryDate: nw.discountExpiryDate || matchingNormal?.discountExpiryDate
       };
     });
 
-    // Build unified product catalog preserving all types
+    // Build unified product catalog keyed by product identity (preventing corrupted cross-brand duplicates)
     const productMap = new Map<string, Product>();
 
-    // Step 1: Add fallback products as base catalog
-    FALLBACK_PRODUCTS.forEach(fp => {
-      const key = (fp.ean || '').replace(/\D/g, '') || fp.id;
-      if (key) productMap.set(key, { ...fp });
-    });
+    // Step 1: ONLY use fallback products when Google Sheets returned zero products across all tabs
+    if (normalList.length === 0 && synchronizedOffers.length === 0 && synchronizedNews.length === 0) {
+      FALLBACK_PRODUCTS.forEach(fp => {
+        const key = getIdentityKey(fp);
+        if (key) productMap.set(key, { ...fp });
+      });
+    }
 
-    // Step 2: Overlay normal products
+    // Step 2: Add clean deduplicated normal products from "Produtos"
     normalList.forEach(p => {
       if (!p) return;
-      const key = (p.ean || '').replace(/\D/g, '') || p.id;
+      const key = getIdentityKey(p);
       const existing = productMap.get(key);
-      productMap.set(key, existing ? { ...existing, ...p } : { ...p });
+      productMap.set(key, existing ? resolveDuplicatePair(existing, p) : { ...p });
     });
 
     // Step 3: Overlay offers
     synchronizedOffers.forEach(p => {
       if (!p) return;
-      const key = (p.ean || '').replace(/\D/g, '') || p.id;
+      const key = getIdentityKey(p);
       const existing = productMap.get(key);
-      productMap.set(key, existing ? { ...existing, ...p, type: 'offer' } : { ...p });
+      productMap.set(key, existing ? { ...resolveDuplicatePair(existing, p), type: 'offer' } : { ...p });
     });
 
     // Step 4: Overlay news
     synchronizedNews.forEach(p => {
       if (!p) return;
-      const key = (p.ean || '').replace(/\D/g, '') || p.id;
+      const key = getIdentityKey(p);
       const existing = productMap.get(key);
       if (!existing || existing.type !== 'offer') {
-        productMap.set(key, existing ? { ...existing, ...p, type: 'new' } : { ...p });
+        productMap.set(key, existing ? { ...resolveDuplicatePair(existing, p), type: 'new' } : { ...p });
       }
     });
 
     const allProducts = Array.from(productMap.values());
+
+    // Step 5: Merge Firestore / local product_photos overrides
+    try {
+      const overridesList: Array<{ productId?: string; ean?: string; description?: string; photo: string; syncedToSheet?: boolean; updatedAt?: number }> = [];
+      try {
+        const localRaw = localStorage.getItem('VENDAS_product_photo_overrides');
+        if (localRaw) {
+          const parsed = JSON.parse(localRaw);
+          if (Array.isArray(parsed)) overridesList.push(...parsed);
+        }
+      } catch (_) {}
+
+      if (!isFirestoreQuotaExhausted()) {
+        try {
+          let snap = await withTimeout(getDocsFromServer(collection(db, 'product_photos')), 2000, null as any);
+          if (!snap) {
+            snap = await withTimeout(getDocs(collection(db, 'product_photos')), 1500, null as any);
+          }
+          if (snap && snap.docs) {
+            snap.docs.forEach((d: any) => {
+              const data = d.data();
+              if (data) overridesList.push(data);
+            });
+          }
+        } catch (_) {}
+      }
+
+      if (overridesList.length > 0) {
+        const nowTs = Date.now();
+        // Sort newest first so latest override wins
+        overridesList.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+
+        const overrideById = new Map<string, any>();
+        const overrideByEan = new Map<string, any>();
+        const overrideByDesc = new Map<string, any>();
+
+        overridesList.forEach(ov => {
+          const oId = cleanStr(ov.productId);
+          const oIdNum = cleanNum(ov.productId);
+          const oEan = cleanNum(ov.ean);
+          const oDesc = cleanStr(ov.description);
+          const shouldApply = ov.syncedToSheet === false || (ov.updatedAt && (nowTs - Number(ov.updatedAt) < 1800000));
+          if (!shouldApply) return;
+
+          if (oId && !overrideById.has(oId)) overrideById.set(oId, ov);
+          if (oIdNum && !overrideById.has(oIdNum)) overrideById.set(oIdNum, ov);
+          if (oEan && oEan.length > 3 && !overrideByEan.has(oEan)) overrideByEan.set(oEan, ov);
+          if (oDesc && oDesc.length > 5 && !overrideByDesc.has(oDesc)) overrideByDesc.set(oDesc, ov);
+        });
+
+        if (overrideById.size > 0 || overrideByEan.size > 0 || overrideByDesc.size > 0) {
+          allProducts.forEach(p => {
+            if (!p) return;
+            const pId = cleanStr(p.id);
+            const pIdNum = cleanNum(p.id);
+            const pEan = cleanNum(p.ean);
+            const pDesc = cleanStr(p.description);
+            const match = overrideById.get(pId) || overrideById.get(pIdNum) || overrideByEan.get(pEan) || overrideByDesc.get(pDesc);
+            if (match && match.photo !== undefined) {
+              p.photo = match.photo;
+              (p as any).foto = match.photo;
+            }
+          });
+        }
+      }
+    } catch (_) {}
     
     allProducts.forEach(p => {
       if (p) {
@@ -1009,8 +1229,12 @@ export const dataService = {
       }
     });
 
+    allProducts.sort((a, b) =>
+      String(a?.description || '').localeCompare(String(b?.description || ''), 'pt-BR', { sensitivity: 'base', numeric: true })
+    );
+
     if (allProducts.length > 0) {
-      this.setCache(`all_products_${currentRegional}`, allProducts);
+      this.setCache(`all_products_v5_${currentRegional}`, allProducts);
     }
     return allProducts;
   },
@@ -1019,7 +1243,7 @@ export const dataService = {
     const isShared = isSharedLinkActive();
     // Return cached data immediately ONLY if not in shared link mode and not forceRefresh
     if (!isShared && !forceRefresh) {
-      const cached = this.getCache(`all_products_${currentRegional}`) as Product[] | null;
+      const cached = this.getCache(`all_products_v5_${currentRegional}`) as Product[] | null;
       if (cached && Array.isArray(cached) && cached.length > 0) {
         cached.forEach(p => {
           if (p) {
@@ -1030,6 +1254,9 @@ export const dataService = {
             }
           }
         });
+        cached.sort((a, b) =>
+          String(a?.description || '').localeCompare(String(b?.description || ''), 'pt-BR', { sensitivity: 'base', numeric: true })
+        );
         callback(cached);
       }
     }
@@ -1044,13 +1271,21 @@ export const dataService = {
     const interval = setInterval(() => update(false), 15000); // 15 seconds polling to respect quotas while keeping live data
 
     const onFocus = () => update(true);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') update(true);
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) update(true);
+    };
     window.addEventListener('focus', onFocus);
-    window.addEventListener('visibilitychange', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onPageShow);
 
     return () => {
       clearInterval(interval);
       window.removeEventListener('focus', onFocus);
-      window.removeEventListener('visibilitychange', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onPageShow);
     };
   },
 
@@ -1244,13 +1479,21 @@ export const dataService = {
     const interval = setInterval(fetchClients, 10000); // Poll every 10 seconds
 
     const onFocus = () => fetchClients();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') fetchClients();
+    };
+    const onPageShow = (e: PageTransitionEvent) => {
+      if (e.persisted) fetchClients();
+    };
     window.addEventListener('focus', onFocus);
-    window.addEventListener('visibilitychange', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pageshow', onPageShow);
 
     return () => {
       clearInterval(interval);
       window.removeEventListener('focus', onFocus);
-      window.removeEventListener('visibilitychange', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pageshow', onPageShow);
     };
   },
 
@@ -1340,6 +1583,11 @@ export const dataService = {
       const pendingQueue: any[] = JSON.parse(localStorage.getItem('pending_orders_queue') || '[]');
       pendingQueue.push({ order: orderWithId, regional: currentRegional, timestamp: Date.now() });
       localStorage.setItem('pending_orders_queue', JSON.stringify(pendingQueue));
+      // Invalidate local orders-with-items cache immediately
+      memoryCache.delete(`orders_with_items_${currentRegional}`);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('orders-updated', { detail: { order: orderWithId } }));
+      }
     } catch (_) {}
 
     // 2. Clear local cart cache immediately
@@ -1387,6 +1635,10 @@ export const dataService = {
         const pendingQueue: any[] = JSON.parse(localStorage.getItem('pending_orders_queue') || '[]');
         const updatedQueue = pendingQueue.filter(p => p.order?.id !== id);
         localStorage.setItem('pending_orders_queue', JSON.stringify(updatedQueue));
+        memoryCache.delete(`orders_with_items_${currentRegional}`);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('orders-updated', { detail: { orderId: id } }));
+        }
       } catch (_) {}
     }).catch(err => {
       console.warn('Order background sync delayed, kept in local queue for auto-retry:', err);
@@ -1434,72 +1686,128 @@ export const dataService = {
     }
   },
 
-  // Orders from Google Sheets with Automatic Discovery
-  async getOrdersFromSheets() {
-    try {
-      const statusRes = await safeFetch(`/api/status`, '', {
-        headers: this.getHeaders()
-      });
-      const availableSheets = statusRes.data?.spreadsheetInfo?.sheets || [];
-      
-      const potentialNames = ['pedidos', 'vendas', 'orders', 'venda', 'lista pedidos', 'realizados', 'finalizados', 'resumo', 'relatorio', 'planilha'];
-      const targetSheet = availableSheets.find((s: string) => 
-        potentialNames.some(p => s.toLowerCase().includes(p))
-      );
-
-      if (!targetSheet) {
-        console.warn('No order sheet found automatically, trying fallback list.');
-        // Fallback to manual check of common names if status failed or list empty
+  async getOrdersWithItemsFromSheets(forceRefresh: boolean = false): Promise<Order[]> {
+    const cacheKey = `orders_with_items_${currentRegional}`;
+    if (!forceRefresh) {
+      const mem = memoryCache.get(cacheKey);
+      if (mem && Date.now() - mem.timestamp < 20000) {
+        return mem.data as Order[];
       }
+    }
 
-      const sheetToFetch = targetSheet || 'Pedidos';
-      const response = await safeFetch(`/api/data/${sheetToFetch}`, sheetToFetch, {
-        headers: this.getHeaders()
-      });
-      
-      if (!Array.isArray(response.data)) return [];
+    const extractField = (r: any, names: string[]) => {
+      const normalizedNames = names.map(n => n.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+      const keys = Object.keys(r || {});
+      const keysNormalized = keys.map(k => String(k).trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+      for (const name of normalizedNames) {
+        const idx = keysNormalized.findIndex(k => k === name);
+        if (idx !== -1) return r[keys[idx]];
+      }
+      for (const name of normalizedNames) {
+        if (name.length < 3) continue;
+        const idx = keysNormalized.findIndex(k => k.startsWith(name));
+        if (idx !== -1) return r[keys[idx]];
+      }
+      for (const name of normalizedNames) {
+        if (name.length < 4) continue;
+        const idx = keysNormalized.findIndex(k => k.includes(name));
+        if (idx !== -1) return r[keys[idx]];
+      }
+      return undefined;
+    };
 
-      return response.data.map((r: any) => {
-        const findVal = (names: string[]) => {
-          const normalizedNames = names.map(n => n.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""));
-          const keys = Object.keys(r);
-          const keysNormalized = keys.map(k => String(k).trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""));
+    try {
+      const nocache = forceRefresh ? '&nocache=1' : '';
+      const [ordersRowsRes, itemsRowsRes] = await Promise.all([
+        safeFetch(`/api/data/Pedidos?_t=${Date.now()}${nocache}`, 'Pedidos', { headers: this.getHeaders(), timeout: 10000 }).catch(() => ({ data: [] })),
+        safeFetch(`/api/data/ItensPedido?_t=${Date.now()}${nocache}`, 'ItensPedido', { headers: this.getHeaders(), timeout: 10000 }).catch(() => ({ data: [] }))
+      ]);
 
-          for (const name of normalizedNames) {
-            const idx = keysNormalized.findIndex(k => k === name);
-            if (idx !== -1) return r[keys[idx]];
-          }
-          for (const name of normalizedNames) {
-            if (name.length < 3) continue;
-            const idx = keysNormalized.findIndex(k => k.startsWith(name));
-            if (idx !== -1) return r[keys[idx]];
-          }
-          for (const name of normalizedNames) {
-            if (name.length < 4) continue;
-            const idx = keysNormalized.findIndex(k => k.includes(name));
-            if (idx !== -1) return r[keys[idx]];
-          }
-          return undefined;
+      const rawOrders = Array.isArray(ordersRowsRes?.data) ? ordersRowsRes.data : [];
+      const rawItems = Array.isArray(itemsRowsRes?.data) ? itemsRowsRes.data : [];
+
+      const itemsByOrderId = new Map<string, OrderItem[]>();
+      rawItems.forEach((row: any) => {
+        const orderIdRaw = extractField(row, ['IDPedido', 'ID Pedido', 'Pedido', 'ID_PEDIDO']);
+        const orderId = String(orderIdRaw || '').trim();
+        if (!orderId || orderId.toUpperCase().startsWith('CARRINHO_')) return;
+
+        const prodId = String(extractField(row, ['IDProduto', 'ID Produto', 'Codigo', 'ID']) || '').trim();
+        const eanRaw = extractField(row, ['Codigo de Barras', 'Código de Barras', 'EAN', 'Barras', 'GTIN']);
+        const ean = eanRaw ? normalizeEAN(eanRaw) : '';
+        const desc = String(extractField(row, ['Descricao', 'Descrição', 'Produto', 'Nome']) || '').trim();
+        const manufacturer = String(extractField(row, ['Fabricante', 'Industria', 'Marca']) || '').trim();
+        const quantity = parseFlexibleNumber(extractField(row, ['Qtd', 'Qtde', 'Quantidade']) || 0);
+        const finalPrice = parseFlexibleNumber(extractField(row, ['Preco', 'Preço', 'Valor', 'Preco Final']) || 0);
+        const salePrice = parseFlexibleNumber(extractField(row, ['PrecoTabela', 'Preco Tabela', 'Valor Tabela']) || 0) || finalPrice;
+        const discount = parseFlexibleNumber(extractField(row, ['Desconto', '%Desc']) || 0);
+
+        if (quantity <= 0 && !prodId && !ean && !desc) return;
+
+        const item: OrderItem = {
+          id: prodId || ean || desc,
+          ean,
+          description: desc || 'Produto',
+          stock: 999,
+          salePrice,
+          discount,
+          finalPrice,
+          category: '',
+          manufacturer,
+          photo: '',
+          type: 'normal',
+          quantity: quantity > 0 ? quantity : 1
         };
 
-        return {
-          id: findVal(['IDPedido', 'ID', 'Codigo', 'Código', 'PEDIDO', 'Nº', 'NUMERO', 'ORDEM', 'DOC', 'CODIGO']),
-          date: findVal(['Data', 'DATA', 'Dta', 'EMISSAO', 'CRIADO', 'DATA PEDIDO', 'DATA_PEDIDO', 'DATA DO PEDIDO']),
-          clientId: findVal(['IDCliente', 'ID Cliente', 'ClienteID', 'COD CLIENTE', 'ID_CLIENTE', 'CODIGO', 'ID_CLI']),
-          clientName: findVal(['Nome Cliente', 'Cliente', 'NOME', 'RAZAO SOCIAL', 'NOME_CLIENTE', 'FANTASIA', 'NOME FANTASIA']),
-          email: findVal(['Email', 'EMAIL', 'CORREIO', 'CONTATO']),
-          seller: findVal(['Vendedor', 'VENDEDOR', 'REPRES', 'REPRESENTANTE', 'VEND', 'NOME VENDEDOR']),
-          phone: findVal(['Celular', 'TEL', 'TELEFONE', 'WHATSAPP', 'FONE', 'CEL', 'CONTATO']),
-          total: parseFlexibleNumber(findVal(['Total', 'VALOR', 'PRECO', 'VALOR TOTAL', 'SUBTOTAL', 'LIQUIDO', 'VALOR_TOTAL']) || 0),
-          status: findVal(['Status', 'STATUS', 'SITUACAO', 'SITUACAO PEDIDO', 'SIT', 'SITUACAO_PEDIDO']),
-          observation: findVal(['Observacao', 'OBS', 'COMENTARIO', 'OBSERVACOES', 'MOTIVO']),
-          pdfUrl: findVal(['PdfUrl', 'PDF', 'LINK', 'URL', 'ARQUIVO', 'LINK_PDF'])
-        } as Order;
-      }).filter(o => (o.id || o.date || o.clientName) && (o.total > 0 || o.clientName));
-    } catch (error: any) {
-      console.error('Error fetching orders from Sheets:', error);
-      return [];
+        const existing = itemsByOrderId.get(orderId) || [];
+        existing.push(item);
+        itemsByOrderId.set(orderId, existing);
+      });
+
+      const mappedOrders: Order[] = rawOrders
+        .map((r: any) => {
+          const id = String(extractField(r, ['IDPedido', 'ID', 'Codigo', 'Código', 'PEDIDO', 'Nº', 'NUMERO']) || '').trim();
+          const dateVal = extractField(r, ['Data', 'DATA', 'Dta', 'EMISSAO', 'CRIADO', 'DATA PEDIDO', 'DATA_PEDIDO']);
+          const clientId = String(extractField(r, ['IDCliente', 'ID Cliente', 'ClienteID', 'COD CLIENTE', 'ID_CLIENTE', 'ID_CLI']) || '').trim();
+          const clientCnpj = String(extractField(r, ['CNPJ', 'CPF/CNPJ', 'ClientCnpj']) || '').trim();
+          const clientName = String(extractField(r, ['Nome Cliente', 'Cliente', 'NOME', 'RAZAO SOCIAL', 'FANTASIA', 'NOME FANTASIA']) || '').trim();
+          const email = String(extractField(r, ['Email', 'EMAIL', 'CORREIO']) || '').trim();
+          const seller = String(extractField(r, ['Vendedor', 'VENDEDOR', 'REPRES', 'REPRESENTANTE', 'VEND']) || '').trim();
+          const phone = String(extractField(r, ['Celular', 'TEL', 'TELEFONE', 'WHATSAPP', 'FONE']) || '').trim();
+          const total = parseFlexibleNumber(extractField(r, ['Total', 'VALOR', 'VALOR TOTAL', 'SUBTOTAL', 'LIQUIDO']) || 0);
+          const status = (String(extractField(r, ['Status', 'STATUS', 'SITUACAO']) || 'Novo').trim() || 'Novo') as Order['status'];
+          const observation = String(extractField(r, ['Observacao', 'OBS', 'OBSERVACOES']) || '').trim();
+          const pdfUrl = String(extractField(r, ['PdfUrl', 'PDF', 'LINK', 'URL']) || '').trim();
+
+          return {
+            id,
+            date: dateVal !== undefined && dateVal !== null ? String(dateVal) : '',
+            clientId,
+            clientCnpj,
+            clientName,
+            email,
+            seller,
+            phone,
+            total,
+            status,
+            items: (id && itemsByOrderId.get(id)) || [],
+            observation,
+            pdfUrl
+          } as Order;
+        })
+        .filter((o: Order) => (o.id || o.date || o.clientName) && (o.items.length > 0 || o.total > 0 || o.clientName));
+
+      memoryCache.set(cacheKey, { data: mappedOrders, timestamp: Date.now() });
+      return mappedOrders;
+    } catch (err) {
+      console.warn('Error fetching orders with items from Sheets:', err);
+      const cached = memoryCache.get(cacheKey);
+      return cached ? (cached.data as Order[]) : [];
     }
+  },
+
+  async getOrdersFromSheets(): Promise<Order[]> {
+    return this.getOrdersWithItemsFromSheets();
   },
 
   async getCartsFromSheets() {
@@ -1551,40 +1859,257 @@ export const dataService = {
           itemsCount: parseInt(String(findVal(['Itens', 'Item', 'Quantidade', 'Qtd', 'QTDE_ITENS', 'TOTAL_ITENS', 'ITEMS', 'PRODUTOS', 'LINHAS', 'QTDE', 'QUANTIDADE', 'ITEM']) || 0)),
           total: parseFlexibleNumber(findVal(['Total', 'VALOR', 'PRECO', 'SOMA', 'VALOR_TOTAL', 'TOTAL_CARRINHO', 'VALOR TOTAL', 'SUBTOTAL']) || 0),
         };
-      }).filter(c => c.clientName || c.id || c.total > 0);
+      }).filter((c: any) => c.clientName || c.id || c.total > 0);
     } catch (error: any) {
       return [];
     }
   },
 
-  async getOrders(): Promise<Order[]> {
-    const q = query(collection(db, 'orders'), orderBy('date', 'desc'));
-    const snapshot = await getDocs(q);
-    return snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Order));
+  getLocalRecentOrders(): Order[] {
+    const collected: Order[] = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith('recent_orders_')) {
+          try {
+            const parsed = JSON.parse(localStorage.getItem(key) || '[]');
+            if (Array.isArray(parsed)) {
+              parsed.forEach((o: any) => {
+                if (o && typeof o === 'object') collected.push(o as Order);
+              });
+            }
+          } catch (_) {}
+        }
+      }
+      const pendingRaw = localStorage.getItem('pending_orders_queue');
+      if (pendingRaw) {
+        const pending = JSON.parse(pendingRaw);
+        if (Array.isArray(pending)) {
+          pending.forEach((p: any) => {
+            if (p?.order && typeof p.order === 'object') collected.push(p.order as Order);
+          });
+        }
+      }
+    } catch (_) {}
+    return collected;
   },
 
-  subscribeOrders(clientId: string | null, sellerName: string | null, isAdmin: boolean, callback: (orders: Order[]) => void) {
-    // We'll use Firestore for real-time updates in the app, 
-    // but the data is also mirrored to Sheets.
-    // If the user wants ONLY Sheets, we'd poll here.
-    const path = 'orders';
-    let q = query(collection(db, path), orderBy('date', 'desc'));
-    
-    if (!isAdmin) {
-      if (clientId) {
-        q = query(collection(db, path), where('clientId', '==', clientId), orderBy('date', 'desc'));
-      } else if (sellerName) {
-        q = query(collection(db, path), where('seller', '==', sellerName), orderBy('date', 'desc'));
+  mergeAndSortOrders(sources: Order[][]): Order[] {
+    const byId = new Map<string, Order>();
+
+    const getOrderTime = (o: Order): number => {
+      const parsed = parseOrderDate(o.date);
+      if (parsed > 0) return parsed;
+      const idDigits = String(o.id || '').replace(/\D/g, '');
+      const num = Number(idDigits);
+      return num > 1000000000000 ? num : 0;
+    };
+
+    for (const list of sources) {
+      for (const raw of list) {
+        if (!raw) continue;
+        const id = String(raw.id || '').trim() || `${raw.clientId || ''}_${raw.date || ''}_${raw.total || 0}`;
+        const existing = byId.get(id);
+        if (!existing) {
+          byId.set(id, { ...raw, id, items: Array.isArray(raw.items) ? raw.items : [] });
+        } else {
+          const existingItems = Array.isArray(existing.items) ? existing.items : [];
+          const incomingItems = Array.isArray(raw.items) ? raw.items : [];
+          const mergedItems = incomingItems.length > existingItems.length ? incomingItems : existingItems;
+          byId.set(id, {
+            ...existing,
+            ...raw,
+            id,
+            date: parseOrderDate(raw.date) >= parseOrderDate(existing.date) ? (raw.date || existing.date) : existing.date,
+            clientCnpj: raw.clientCnpj || existing.clientCnpj || '',
+            items: mergedItems
+          });
+        }
       }
-    } else if (clientId && clientId !== '*') {
-      q = query(collection(db, path), where('clientId', '==', clientId), orderBy('date', 'desc'));
     }
 
-    return onSnapshot(q, (snapshot) => {
-      callback(snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Order)));
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+    return Array.from(byId.values()).sort((a, b) => {
+      const diff = getOrderTime(b) - getOrderTime(a);
+      if (diff !== 0) return diff;
+      return String(b.id || '').localeCompare(String(a.id || ''));
     });
+  },
+
+  doesOrderMatchClientOrSeller(
+    order: Order,
+    clientId: string | null,
+    sellerName: string | null,
+    isAdmin: boolean,
+    clientContext?: { id?: string; cnpj?: string; name?: string; tradeName?: string }
+  ): boolean {
+    const cleanStr = (v?: any) =>
+      String(v || '')
+        .trim()
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ');
+    const stripZeros = (v?: any) => String(v || '').trim().replace(/^0+/, '');
+    const digitsOnly = (v?: any) => String(v || '').replace(/\D/g, '');
+
+    const targetId = clientContext?.id || clientId;
+    if (targetId && targetId !== '*') {
+      const targetIdClean = cleanStr(targetId);
+      const targetIdNoZero = stripZeros(targetIdClean);
+      const orderIdClean = cleanStr(order.clientId);
+      const orderIdNoZero = stripZeros(orderIdClean);
+
+      if (orderIdClean && (orderIdClean === targetIdClean || (targetIdNoZero && orderIdNoZero === targetIdNoZero))) {
+        return true;
+      }
+
+      const targetCnpj = digitsOnly(clientContext?.cnpj);
+      if (targetCnpj.length >= 11) {
+        const orderCnpj = digitsOnly((order as any).clientCnpj || (order as any).cnpj || '');
+        const orderClientIdDigits = digitsOnly(order.clientId);
+        if ((orderCnpj.length >= 11 && orderCnpj === targetCnpj) || (orderClientIdDigits.length >= 11 && orderClientIdDigits === targetCnpj)) {
+          return true;
+        }
+      }
+
+      const targetNames = [cleanStr(clientContext?.tradeName), cleanStr(clientContext?.name)].filter(n => n.length >= 4);
+      const orderName = cleanStr(order.clientName);
+      if (orderName && targetNames.some(tn => orderName === tn || (tn.length >= 6 && (orderName.includes(tn) || tn.includes(orderName))))) {
+        return true;
+      }
+
+      return false;
+    }
+
+    if (!isAdmin && sellerName) {
+      const targetSeller = cleanStr(sellerName);
+      const orderSeller = cleanStr(order.seller);
+      return Boolean(orderSeller && targetSeller && (orderSeller.includes(targetSeller) || targetSeller.includes(orderSeller)));
+    }
+
+    return true;
+  },
+
+  async getOrders(): Promise<Order[]> {
+    let firestoreOrders: Order[] = [];
+    if (!isFirestoreQuotaExhausted()) {
+      try {
+        let snapshot = await withTimeout(getDocsFromServer(collection(db, 'orders')), 3000, null as any);
+        if (!snapshot) {
+          snapshot = await withTimeout(getDocs(collection(db, 'orders')), 2000, null as any);
+        }
+        if (snapshot && snapshot.docs) {
+          firestoreOrders = snapshot.docs.map((docSnap: any) => {
+            const data = docSnap.data();
+            return { ...data, id: String(data?.id || docSnap.id) } as Order;
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, 'orders');
+      }
+    }
+
+    const [sheetOrders, localOrders] = await Promise.all([
+      this.getOrdersWithItemsFromSheets().catch(() => []),
+      Promise.resolve(this.getLocalRecentOrders())
+    ]);
+
+    return this.mergeAndSortOrders([firestoreOrders, sheetOrders, localOrders]);
+  },
+
+  subscribeOrders(
+    clientId: string | null,
+    sellerName: string | null,
+    isAdmin: boolean,
+    callback: (orders: Order[]) => void,
+    clientContext?: { id?: string; cnpj?: string; name?: string; tradeName?: string }
+  ) {
+    const path = 'orders';
+    let firestoreOrders: Order[] = [];
+    let sheetOrders: Order[] = [];
+    let disposed = false;
+
+    const emitMerged = () => {
+      if (disposed) return;
+      const localOrders = this.getLocalRecentOrders();
+      const merged = this.mergeAndSortOrders([firestoreOrders, sheetOrders, localOrders]);
+      const filtered = merged.filter(o =>
+        this.doesOrderMatchClientOrSeller(o, clientId, sellerName, isAdmin, clientContext)
+      );
+      callback(filtered);
+    };
+
+    // Emit local cache immediately so UI is responsive while network sources load
+    emitMerged();
+
+    // Load Google Sheets Pedidos + ItensPedido in background
+    const refreshFromSheetsAndServer = (forceSheets = false) => {
+      this.getOrdersWithItemsFromSheets(forceSheets)
+        .then((rows) => {
+          sheetOrders = rows || [];
+          emitMerged();
+        })
+        .catch(() => {});
+
+      if (!isFirestoreQuotaExhausted()) {
+        withTimeout(getDocsFromServer(collection(db, path)), 3000, null as any)
+          .then((snap) => {
+            if (snap && snap.docs) {
+              firestoreOrders = snap.docs.map((docSnap: any) => {
+                const data = docSnap.data();
+                return { ...data, id: String(data?.id || docSnap.id) } as Order;
+              });
+              emitMerged();
+            }
+          })
+          .catch(() => {});
+      }
+    };
+
+    refreshFromSheetsAndServer(false);
+
+    // Subscribe directly to collection(db, 'orders') without composite where+orderBy
+    // so Firestore never fails with "failed-precondition: The query requires an index".
+    let unsubscribeSnapshot = () => {};
+    if (!isFirestoreQuotaExhausted()) {
+      try {
+        unsubscribeSnapshot = onSnapshot(
+          collection(db, path),
+          (snapshot) => {
+            firestoreOrders = snapshot.docs.map((docSnap) => {
+              const data = docSnap.data();
+              return { ...data, id: String(data?.id || docSnap.id) } as Order;
+            });
+            emitMerged();
+          },
+          (error) => {
+            handleFirestoreError(error, OperationType.LIST, path);
+          }
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.LIST, path);
+      }
+    }
+
+    const onOrdersUpdated = () => refreshFromSheetsAndServer(true);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshFromSheetsAndServer(false);
+      }
+    };
+    const onFocus = () => refreshFromSheetsAndServer(false);
+
+    window.addEventListener('orders-updated', onOrdersUpdated);
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      disposed = true;
+      unsubscribeSnapshot();
+      window.removeEventListener('orders-updated', onOrdersUpdated);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', onFocus);
+    };
   },
 
   // Favorites
@@ -1851,7 +2376,7 @@ export const dataService = {
         return String(row.IDPedido || row.idpedido || row.IDPEDIDO || '').trim() === cartId;
       });
 
-      const cachedProds = (this.getCache(`all_products_${currentRegional}`) || this.getCache(`products_${currentRegional}`) || []) as Product[];
+      const cachedProds = (this.getCache(`all_products_v5_${currentRegional}`) || this.getCache(`all_products_${currentRegional}`) || this.getCache(`products_${currentRegional}`) || []) as Product[];
 
       return cartRows.map((row: any) => {
         const quantity = Number(row.Qtd || row.qtd || row.QTD || 0);
@@ -2142,12 +2667,13 @@ export const dataService = {
     imageUrl: string, 
     type: 'normal' | 'offer' | 'new',
     extra?: { ean?: string; description?: string; manufacturer?: string }
-  ) {
+  ): Promise<{ success: boolean; error?: string; cloudOnly?: boolean; warning?: string }> {
     const sheetName = type === 'offer' ? 'Ofertas' : type === 'new' ? 'Lancamentos' : 'Produtos';
     const cleanUrl = (imageUrl || '').trim();
     const cleanId = String(productId || '').trim();
     const cleanEan = extra?.ean ? String(extra.ean).trim().replace(/\D/g, '') : '';
     const cleanDesc = extra?.description ? String(extra.description).trim().toLowerCase() : '';
+    const spreadsheetId = getSpreadsheetId(currentRegional);
 
     // Function to update any cached product array in memory and localStorage
     const updateCachedList = (key: string) => {
@@ -2177,16 +2703,20 @@ export const dataService = {
 
     // Update all relevant regional product caches immediately
     ['Produtos', 'Ofertas', 'Lancamentos'].forEach(s => {
-      updateCachedList(`products_${currentRegional}_${s}`);
+      updateCachedList(`products_v5_${currentRegional}_${s}`);
     });
-    updateCachedList(`all_products_${currentRegional}`);
+    updateCachedList(`all_products_v5_${currentRegional}`);
 
+    let sheetsSuccess = false;
+    let lastError = '';
+
+    // 1. Try Apps Script first if configured
     const appsScriptUrl = getAppsScriptUrl();
     if (appsScriptUrl) {
       try {
         const resData = await postToAppsScript(appsScriptUrl, {
           action: 'update-image',
-          spreadsheetId: getSpreadsheetId(currentRegional),
+          spreadsheetId,
           id: productId,
           ean: extra?.ean,
           description: extra?.description,
@@ -2194,30 +2724,110 @@ export const dataService = {
           sheetName
         });
         if (resData?.sucesso || resData?.success) {
-          return { success: true };
+          sheetsSuccess = true;
+        } else if (resData?.error) {
+          lastError = String(resData.error);
         }
       } catch (error: any) {
         console.warn('Apps Script update-image fallback to backend API:', error);
+        lastError = error?.message || lastError;
       }
     }
 
-    try {
-      const response = await axios.post(`${getApiUrl()}/api/product/update-image`, {
+    // 2. Try Backend API (/api/product/update-image) if Apps Script didn't succeed
+    if (!sheetsSuccess) {
+      const configuredApiUrl = getApiUrl();
+      const candidateEndpoints = configuredApiUrl
+        ? [`${configuredApiUrl}/api/product/update-image`, '/api/product/update-image']
+        : ['/api/product/update-image'];
+
+      const payload = {
         id: productId,
         ean: extra?.ean,
         description: extra?.description,
         imageUrl: cleanUrl,
-        sheetName
-      }, {
-        headers: this.getHeaders(),
-        timeout: 15000
-      });
-      return { success: !!response.data.success };
-    } catch (error: any) {
-      console.error('Error updating product image via backend API:', error);
-      const errorMsg = error.response?.data?.error || error.response?.data?.message || error.message || 'Erro ao sincronizar com a planilha.';
-      return { success: false, error: errorMsg };
+        sheetName,
+        spreadsheetId
+      };
+
+      for (const endpoint of candidateEndpoints) {
+        try {
+          const response = await axios.post(endpoint, payload, {
+            headers: this.getHeaders(),
+            timeout: 20000
+          });
+          if (isHtmlResponse(response.data)) {
+            lastError = 'O endpoint retornou HTML em vez de resposta JSON da API.';
+            continue;
+          }
+          if (response.data?.success || response.data?.sucesso) {
+            sheetsSuccess = true;
+            lastError = '';
+            break;
+          }
+          if (response.data?.error || response.data?.message) {
+            lastError = String(response.data.error || response.data.message);
+          }
+        } catch (error: any) {
+          console.error(`Error updating product image via ${endpoint}:`, error);
+          const serverErr = error.response?.data?.error || error.response?.data?.message;
+          lastError = serverErr || error.message || lastError || 'Erro ao sincronizar com a planilha.';
+        }
+      }
     }
+
+    // 3. Persist photo override locally & in Firestore so changes are saved across reloads and shared links
+    const nowTs = Date.now();
+    const overrideEntry = {
+      productId: cleanId,
+      ean: cleanEan,
+      description: extra?.description || '',
+      photo: cleanUrl,
+      syncedToSheet: sheetsSuccess,
+      updatedAt: nowTs
+    };
+
+    try {
+      const localRaw = localStorage.getItem('VENDAS_product_photo_overrides');
+      const arr = localRaw ? (JSON.parse(localRaw) as any[]) : [];
+      const filtered = Array.isArray(arr)
+        ? arr.filter(item =>
+            !(cleanId && String(item.productId || '') === cleanId) &&
+            !(cleanEan && cleanEan.length > 3 && String(item.ean || '') === cleanEan)
+          )
+        : [];
+      filtered.unshift(overrideEntry);
+      localStorage.setItem('VENDAS_product_photo_overrides', JSON.stringify(filtered.slice(0, 200)));
+    } catch (_) {}
+
+    let firestoreSaved = false;
+    if (!isFirestoreQuotaExhausted()) {
+      try {
+        const docKeyRaw = cleanId ? `id_${cleanId}` : (cleanEan ? `ean_${cleanEan}` : `desc_${nowTs}`);
+        const docKey = docKeyRaw.replace(/[^a-zA-Z0-9_-]/g, '_');
+        await withTimeout(setDoc(doc(db, 'product_photos', docKey), overrideEntry, { merge: true }), 2500);
+        firestoreSaved = true;
+      } catch (fsErr: any) {
+        console.warn('Firestore product_photos sync failed:', fsErr?.message || fsErr);
+      }
+    }
+
+    if (sheetsSuccess) {
+      return { success: true };
+    }
+
+    if (firestoreSaved) {
+      return {
+        success: true,
+        cloudOnly: true,
+        warning: lastError || 'Planilha não sincronizada, mas a imagem foi salva na nuvem.'
+      };
+    }
+
+    return {
+      success: false,
+      error: lastError || 'Verifique se a planilha está compartilhada com o e-mail da conta de serviço.'
+    };
   },
 
   // Banner Messages

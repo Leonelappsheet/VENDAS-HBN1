@@ -12,6 +12,26 @@ export function formatCNPJ(val?: string): string {
   return val;
 }
 
+export function normalizeCNPJDigits(val?: string | number | null): string {
+  if (val === null || val === undefined) return '';
+  const digits = String(val).replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.length >= 11 && digits.length < 14) {
+    return digits.padStart(14, '0');
+  }
+  return digits;
+}
+
+function cnpjsMatch(a?: string | number | null, b?: string | number | null): boolean {
+  const normA = normalizeCNPJDigits(a);
+  const normB = normalizeCNPJDigits(b);
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+  const trimA = normA.replace(/^0+/, '');
+  const trimB = normB.replace(/^0+/, '');
+  return Boolean(trimA && trimB && trimA === trimB);
+}
+
 export function findBestMatchingClient(
   cnpj?: string,
   clientName?: string,
@@ -19,15 +39,15 @@ export function findBestMatchingClient(
 ): Client | null {
   if (!clients || clients.length === 0) return null;
 
-  const cleanCnpj = cnpj ? cnpj.replace(/\D/g, '') : '';
+  const cleanCnpj = normalizeCNPJDigits(cnpj);
+  const rawCnpjDigits = cnpj ? String(cnpj).replace(/\D/g, '') : '';
   const cleanName = clientName ? clientName.trim().toLowerCase() : '';
 
-  // 1. If CNPJ is provided, match strictly by CNPJ or ID first
-  if (cleanCnpj && cleanCnpj.length >= 8) {
+  // 1. If CNPJ is provided, match strictly by normalized CNPJ (handles leading zeros) or ID first
+  if (rawCnpjDigits && rawCnpjDigits.length >= 8) {
     const matchedByCnpj = clients.find(c => {
-      const dbCnpj = c.cnpj ? c.cnpj.replace(/\D/g, '') : '';
       const dbId = c.id ? String(c.id).replace(/\D/g, '') : '';
-      return (dbCnpj && dbCnpj === cleanCnpj) || (dbId && dbId === cleanCnpj);
+      return cnpjsMatch(c.cnpj, rawCnpjDigits) || (dbId && dbId === rawCnpjDigits);
     });
     if (matchedByCnpj) {
       return matchedByCnpj;
@@ -41,8 +61,8 @@ export function findBestMatchingClient(
       const dbName = (c.name || '').trim().toLowerCase();
       const dbTrade = (c.tradeName || '').trim().toLowerCase();
       
-      const dbCnpj = c.cnpj ? c.cnpj.replace(/\D/g, '') : '';
-      if (cleanCnpj && dbCnpj && cleanCnpj !== dbCnpj) return false;
+      const dbCnpj = normalizeCNPJDigits(c.cnpj);
+      if (cleanCnpj && dbCnpj && !cnpjsMatch(cleanCnpj, dbCnpj)) return false;
 
       return dbName === cleanName || dbTrade === cleanName;
     });
@@ -57,8 +77,8 @@ export function findBestMatchingClient(
         const dbName = (c.name || '').trim().toLowerCase();
         const dbTrade = (c.tradeName || '').trim().toLowerCase();
         
-        const dbCnpj = c.cnpj ? c.cnpj.replace(/\D/g, '') : '';
-        if (cleanCnpj && dbCnpj && cleanCnpj !== dbCnpj) return false;
+        const dbCnpj = normalizeCNPJDigits(c.cnpj);
+        if (cleanCnpj && dbCnpj && !cnpjsMatch(cleanCnpj, dbCnpj)) return false;
 
         const matchesName = distinctiveWords.every(w => dbName.includes(w));
         const matchesTrade = distinctiveWords.every(w => dbTrade.includes(w));

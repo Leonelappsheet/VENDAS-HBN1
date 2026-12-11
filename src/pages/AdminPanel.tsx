@@ -21,13 +21,14 @@ import {
   X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatCurrency, parseFlexibleNumber } from '../lib/utils';
+import { cn, formatCurrency, parseFlexibleNumber, parseOrderDate, formatOrderDateBR } from '../lib/utils';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
 import { REGIONALS, getRegionalLabel } from '../constants/regionals';
 import { ClientSchema } from '../lib/schemas';
 import { doc, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase';
+import { applyHardAppUpdate } from '../utils/appUpdater';
 
 export default function AdminPanel() {
   const { profile } = useAuth();
@@ -274,7 +275,7 @@ export default function AdminPanel() {
       ['PEDIDO Nº', order.id],
       ['CLIENTE', client?.name || 'Não Identificado'],
       ['CNPJ', client?.cnpj || ''],
-      ['DATA', new Date(order.date).toLocaleString()],
+      ['DATA', formatOrderDateBR(order.date, true)],
       ['TOTAL', formatCurrency(order.total)],
       [],
       ['FABRICANTE', 'PRODUTO', 'QUANTIDADE', 'PREÇO UN.', 'TOTAL']
@@ -305,7 +306,8 @@ export default function AdminPanel() {
 
     const cleanCnpjStr = (client?.cnpj || '').replace(/\D/g, '');
 
-    const orderDate = order.date ? new Date(order.date) : new Date();
+    const parsedTs = order.date ? parseOrderDate(order.date) : Date.now();
+    const orderDate = new Date(parsedTs > 0 ? parsedTs : Date.now());
     const dayStr = String(orderDate.getDate()).padStart(2, '0');
     const monthStr = String(orderDate.getMonth() + 1).padStart(2, '0');
     const yearStr = String(orderDate.getFullYear());
@@ -547,7 +549,7 @@ export default function AdminPanel() {
                         <div>
                           <p className="text-sm font-bold text-gray-900 dark:text-white">{order.clientName}</p>
                           <p className="text-[10px] text-gray-400">
-                            {new Date(order.date).toLocaleDateString('pt-BR')} • {order.seller}
+                            {formatOrderDateBR(order.date)} • {order.seller}
                           </p>
                         </div>
                         <div className="text-right">
@@ -817,7 +819,7 @@ export default function AdminPanel() {
                         <div>
                           <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest mb-1">Data</p>
                           <p className="text-sm font-bold text-gray-900 dark:text-white">
-                            {new Date(selectedOrder.date).toLocaleString('pt-BR')}
+                            {formatOrderDateBR(selectedOrder.date, true)}
                           </p>
                         </div>
                         <div>
@@ -1454,8 +1456,9 @@ export default function AdminPanel() {
                           onClick={async () => {
                             try {
                               const newTime = Date.now();
+                              const activeVersion = (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__) ? __APP_VERSION__ : '2.5.13';
                               await setDoc(doc(db, 'system_settings', 'app_version'), {
-                                version: '2.5.1',
+                                version: activeVersion,
                                 buildTime: newTime,
                                 updatedAt: new Date().toISOString(),
                                 message: 'Atualização publicada pelo Studio IA'
@@ -1470,6 +1473,18 @@ export default function AdminPanel() {
                         >
                           <RefreshCw size={15} />
                           <span>Transmitir Atualização Geral Agora</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            toast.loading('Limpando cache e atualizando...', { id: 'manual-app-update' });
+                            await applyHardAppUpdate();
+                          }}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs py-3 px-4 rounded-xl cursor-pointer transition-colors flex items-center justify-center gap-1.5"
+                        >
+                          <RefreshCw size={14} />
+                          Atualizar Esta Tela
                         </button>
 
                         <button

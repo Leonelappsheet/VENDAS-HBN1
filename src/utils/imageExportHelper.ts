@@ -113,6 +113,14 @@ export const sanitizeImageUrl = (rawUrl?: string | null): string => {
   url = url.replace(/^(https?:\/\/)+https?:\/\//i, 'https://');
   url = url.replace(/^https?:\/\/https?:\/\//i, 'https://');
 
+  const safeDecode = (val: string) => {
+    try {
+      return decodeURIComponent(val);
+    } catch {
+      return val;
+    }
+  };
+
   // Next.js / Nuxt / Vercel / Drogaraia / Drogasil image optimization wrappers
   // e.g. https://www.drogaraia.com.br/_next/image?url=https%3A%2F%2Fproduct-data.raiadrogasil.io%2Fimages%2F20131359.webp&w=1200&q=75
   if (url.includes('_next/image') || url.includes('/_ipx/') || url.includes('/_image?')) {
@@ -120,7 +128,7 @@ export const sanitizeImageUrl = (rawUrl?: string | null): string => {
       const parsed = new URL(url.startsWith('http') ? url : `https://${url}`);
       const targetParam = parsed.searchParams.get('url') || parsed.searchParams.get('src') || parsed.searchParams.get('img');
       if (targetParam) {
-        let decoded = decodeURIComponent(targetParam);
+        let decoded = safeDecode(targetParam);
         if (decoded.startsWith('/')) {
           decoded = `${parsed.origin}${decoded}`;
         }
@@ -129,7 +137,7 @@ export const sanitizeImageUrl = (rawUrl?: string | null): string => {
     } catch {
       const match = url.match(/[?&](?:url|src|img)=([^&]+)/i);
       if (match && match[1]) {
-        return sanitizeImageUrl(decodeURIComponent(match[1]));
+        return sanitizeImageUrl(safeDecode(match[1]));
       }
     }
   }
@@ -140,12 +148,12 @@ export const sanitizeImageUrl = (rawUrl?: string | null): string => {
       const parsed = new URL(url.startsWith('http') ? url : `https://${url}`);
       const targetParam = parsed.searchParams.get('imgurl') || parsed.searchParams.get('url') || parsed.searchParams.get('q');
       if (targetParam && (targetParam.startsWith('http://') || targetParam.startsWith('https://'))) {
-        return sanitizeImageUrl(decodeURIComponent(targetParam));
+        return sanitizeImageUrl(safeDecode(targetParam));
       }
     } catch {
       const match = url.match(/[?&](?:imgurl|url|q)=(https?%3A%2F%2F[^&]+|https?:\/\/[^&]+)/i);
       if (match && match[1]) {
-        return sanitizeImageUrl(decodeURIComponent(match[1]));
+        return sanitizeImageUrl(safeDecode(match[1]));
       }
     }
   }
@@ -156,7 +164,7 @@ export const sanitizeImageUrl = (rawUrl?: string | null): string => {
       const parsed = new URL(url);
       const targetParam = parsed.searchParams.get('mediaurl') || parsed.searchParams.get('imgurl');
       if (targetParam) {
-        return sanitizeImageUrl(decodeURIComponent(targetParam));
+        return sanitizeImageUrl(safeDecode(targetParam));
       }
     } catch {}
   }

@@ -205,16 +205,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         
         if (!savedProfile) {
-          // If visitor is opening the catalog, shared industry link, or cart
+          // If visitor is opening an explicit shared industry/cart link
           const search = window.location.search || '';
-          const pathname = window.location.pathname || '';
           const isSharedCatalog = search.includes('ind=') || 
                                  search.includes('cart=') || 
                                  search.includes('industria=') || 
                                  search.includes('shared=') || 
                                  search.includes('lid=') ||
-                                 search.includes('linkId=') ||
-                                 pathname.startsWith('/catalog');
+                                 search.includes('linkId=');
 
           if (isSharedCatalog) {
             const guestProfile: UserProfile = {
@@ -339,6 +337,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
+    try {
+      const uidKey = profile?.uid || 'default';
+      sessionStorage.removeItem(`VENDAS_client_search_${uidKey}`);
+      sessionStorage.removeItem(`VENDAS_client_scroll_${uidKey}`);
+      localStorage.removeItem(`VENDAS_client_search_${uidKey}`);
+    } catch (_) {}
     setProfile(null);
     localStorage.removeItem('VENDAS_profile');
     await auth.signOut();

@@ -6,6 +6,73 @@ export interface MatchResult {
   isEanMatch?: boolean;
 }
 
+export function extractBarcodeFromToken(rawCode?: string | null): string {
+  if (!rawCode) return '';
+  const digits = String(rawCode).replace(/\D/g, '');
+  if (!digits) return '';
+
+  // If OCR or PDF extraction concatenated Internal Code + 13-digit EAN (e.g. 11333017891025111832)
+  if (digits.length > 14) {
+    const eanMatch = digits.match(/(789\d{10}|790\d{10}|\d{13})$/);
+    if (eanMatch) {
+      return normalizeEAN(eanMatch[1]);
+    }
+    return normalizeEAN(digits.slice(-13));
+  }
+
+  return normalizeEAN(digits);
+}
+
+export function findProductByBarcodeOrCode(
+  rawBarcode: string | undefined | null,
+  catalogProducts: any[],
+  extraCodes: Array<string | undefined | null> = []
+): any | null {
+  if (!catalogProducts || catalogProducts.length === 0) return null;
+
+  const barcodeCandidates: string[] = [];
+  if (rawBarcode) {
+    const extracted = extractBarcodeFromToken(rawBarcode);
+    if (extracted) barcodeCandidates.push(extracted);
+    const normRaw = normalizeEAN(rawBarcode);
+    if (normRaw && normRaw !== extracted) barcodeCandidates.push(normRaw);
+  }
+
+  // 1. Strict & normalized EAN match (with and without leading zeros)
+  for (const cand of barcodeCandidates) {
+    const trimmedCand = cand.replace(/^0+/, '');
+    const match = catalogProducts.find(p => {
+      const pEan = normalizeEAN(p.ean);
+      if (!pEan) return false;
+      if (pEan === cand) return true;
+      const trimmedProdEan = pEan.replace(/^0+/, '');
+      return Boolean(trimmedCand && trimmedProdEan && trimmedCand === trimmedProdEan);
+    });
+    if (match) return match;
+  }
+
+  // 2. Check extra codes (e.g. Cód. Prod. Fornecedor / Código interno) against product ID or EAN
+  for (const extra of extraCodes) {
+    if (!extra) continue;
+    const rawStr = String(extra).trim();
+    const digits = rawStr.replace(/\D/g, '');
+    const stripped = digits.replace(/^0+/, '');
+    if (!digits && !rawStr) continue;
+
+    const match = catalogProducts.find(p => {
+      const pId = p.id ? String(p.id).trim() : '';
+      const pIdStripped = pId.replace(/\D/g, '').replace(/^0+/, '');
+      if (pId && (pId === rawStr || (stripped && pIdStripped === stripped))) return true;
+      const pEanNorm = normalizeEAN(p.ean);
+      if (digits.length >= 8 && pEanNorm === normalizeEAN(digits)) return true;
+      return false;
+    });
+    if (match) return match;
+  }
+
+  return null;
+}
+
 export function findBestMatchingProduct(rawSearchText: string, catalogProducts: any[]): MatchResult {
   if (!rawSearchText || !catalogProducts || catalogProducts.length === 0) {
     return { product: null, score: 0 };
@@ -15,12 +82,9 @@ export function findBestMatchingProduct(rawSearchText: string, catalogProducts: 
   const digitsMatches = rawSearchText.match(/\b\d{8,14}\b/g);
   if (digitsMatches) {
     for (const rawCode of digitsMatches) {
-      const norm = normalizeEAN(rawCode);
-      if (norm) {
-        const exact = catalogProducts.find(p => normalizeEAN(p.ean) === norm || String(p.id) === norm);
-        if (exact) {
-          return { product: exact, score: 100, isEanMatch: true };
-        }
+      const exact = findProductByBarcodeOrCode(rawCode, catalogProducts);
+      if (exact) {
+        return { product: exact, score: 100, isEanMatch: true };
       }
     }
   }

@@ -55,7 +55,8 @@ import {
   LogIn
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { cn, formatCurrency, safeCopyToClipboard, getPublicBaseUrl } from '../lib/utils';
+import { cn, formatCurrency, safeCopyToClipboard, getPublicBaseUrl, parseOrderDate, formatOrderDateBR, normalizeEAN } from '../lib/utils';
+import { applyHardAppUpdate } from '../utils/appUpdater';
 import { Toaster, toast } from 'sonner';
 import { ConfigWarning } from '../components/ConfigWarning';
 import { BarcodeScanner } from '../components/BarcodeScanner';
@@ -68,6 +69,13 @@ import { FileText, FileSpreadsheet, Download } from 'lucide-react';
 import { getRegionalLabel } from '../constants/regionals';
 import { preloadProductThumbnails, getManufacturerLogo, createCanvasFallbackImage, getBase64Image, normalizeEANKey, sanitizeImageUrl } from '../utils/imageExportHelper';
 import { findBestMatchingClient, formatCNPJ } from '../utils/clientMatcher';
+import {
+  buildLastPurchaseLookup,
+  buildProductSearchEntry,
+  parseSmartSearchQuery,
+  scoreProductSearch,
+  ProductSearchEntry
+} from '../utils/smartProductSearch';
 import { 
   drawPDFHeader, 
   drawClientDataCard, 
@@ -660,8 +668,32 @@ const ProductCard = React.memo<ProductCardProps>(({
           {product.description}
         </h3>
 
-        {/* Manufacturer */}
-        <p className="text-[8px] sm:text-[9px] md:text-[11px] font-medium text-gray-400 dark:text-gray-500 mb-0.5 sm:mb-1 truncate">{product.manufacturer}</p>
+        {/* Manufacturer, Category & CX EMB */}
+        <div className="flex flex-wrap items-center gap-x-1 gap-y-0.5 mb-0.5 sm:mb-1 min-w-0">
+          {product.manufacturer && (
+            <span className="text-[8px] sm:text-[9px] md:text-[11px] font-medium text-gray-400 dark:text-gray-500 truncate">
+              {product.manufacturer}
+            </span>
+          )}
+          {product.category && product.category.toLowerCase() !== 'geral' && (
+            <>
+              {product.manufacturer && <span className="text-[8px] sm:text-[9px] text-gray-300 dark:text-gray-600 shrink-0">•</span>}
+              <span className="text-[7px] sm:text-[8px] md:text-[10px] font-bold text-orange-600 dark:text-orange-400 uppercase truncate shrink-0">
+                {product.category}
+              </span>
+            </>
+          )}
+          {product.cxEmb && String(product.cxEmb).trim() && String(product.cxEmb).trim() !== '0' && (
+            <>
+              {(product.manufacturer || (product.category && product.category.toLowerCase() !== 'geral')) && (
+                <span className="text-[8px] sm:text-[9px] text-gray-300 dark:text-gray-600 shrink-0">•</span>
+              )}
+              <span className="text-[7px] sm:text-[8px] md:text-[10px] font-bold text-blue-600 dark:text-blue-400 uppercase shrink-0">
+                CX EMB: {/^\d+$/.test(String(product.cxEmb).trim()) ? `${String(product.cxEmb).trim()} UN` : String(product.cxEmb).trim().toUpperCase()}
+              </span>
+            </>
+          )}
+        </div>
 
         {/* Tags */}
         <div className="flex flex-wrap gap-1 mb-1 sm:mb-1.5">
@@ -832,9 +864,9 @@ export default function ProductCatalog() {
   const [sortBy, setSortBy] = useState<'default' | 'price-asc' | 'price-desc' | 'discount' | 'stock' | 'az' | 'za' | 'recent'>(() => {
     try {
       const saved = sessionStorage.getItem('CATALOG_SORT_BY');
-      if (saved) return saved as any;
+      if (saved && saved !== 'default') return saved as any;
     } catch {}
-    return 'default';
+    return 'az';
   });
   const [displayLimit, setDisplayLimit] = useState<number>(() => {
     try {
@@ -866,7 +898,7 @@ export default function ProductCatalog() {
           sessionStorage.removeItem('CATALOG_LAST_SEARCH');
         }
       } catch {}
-    }, 200);
+    }, 120);
     return () => clearTimeout(handler);
   }, [searchInputValue]);
 
@@ -1313,12 +1345,18 @@ export default function ProductCatalog() {
       setFavorites(data);
     }) : () => {};
 
-    const unsubOrders = profile ? dataService.subscribeOrders(
-      selectedClient ? selectedClient.id : null,
-      selectedClient ? null : profile.name,
-      profile.role === 'admin',
+    const unsubOrders = (profile || selectedClient || sharedClientId) ? dataService.subscribeOrders(
+      selectedClient ? selectedClient.id : (sharedClientId || null),
+      selectedClient ? null : (profile?.name || null),
+      profile?.role === 'admin',
       (data) => {
         setLastOrders(data);
+      },
+      {
+        id: selectedClient?.id || sharedClientId || undefined,
+        cnpj: selectedClient?.cnpj || sharedClientCnpj || undefined,
+        name: selectedClient?.name || sharedClientName || undefined,
+        tradeName: selectedClient?.tradeName || sharedClientName || undefined
       }
     ) : () => {};
 
@@ -1492,13 +1530,31 @@ export default function ProductCatalog() {
         ? normalProd.stock 
         : (offerProd.stock ?? 999);
 
-      const syncedPhoto = (normalProd?.photo && normalProd.photo.trim().length > 5)
-        ? normalProd.photo
-        : (offerProd.photo || '');
+      const sanitizeTabPhoto = (val?: string | null) => {
+        const s = String(val || '').trim();
+        return /^(https?:\/\/|data:image\/|\/)/i.test(s) ? s : '';
+      };
+
+      const syncedPhoto = sanitizeTabPhoto(normalProd?.photo) || sanitizeTabPhoto(offerProd.photo);
 
       const syncedDesc = (normalProd?.description && normalProd.description !== 'Produto')
         ? normalProd.description
         : offerProd.description;
+
+      const pickTabCategory = (...cats: Array<string | undefined | null>) => {
+        for (const c of cats) {
+          const cleaned = String(c || '').trim();
+          if (cleaned && cleaned.toLowerCase() !== 'geral') return cleaned;
+        }
+        return 'Geral';
+      };
+      const pickTabCxEmb = (...vals: Array<string | number | undefined | null>) => {
+        for (const v of vals) {
+          const cleaned = String(v ?? '').trim();
+          if (cleaned && cleaned !== '0' && cleaned !== '-') return cleaned;
+        }
+        return '';
+      };
 
       // Update offerProd in ofertasMap with synchronized base price
       const syncedOffer: Product = {
@@ -1510,7 +1566,8 @@ export default function ProductCatalog() {
         discount: disc,
         type: 'offer',
         description: syncedDesc,
-        category: normalProd?.category || offerProd.category,
+        category: pickTabCategory(normalProd?.category, offerProd.category),
+        cxEmb: pickTabCxEmb(normalProd?.cxEmb, offerProd.cxEmb),
         manufacturer: normalProd?.manufacturer || offerProd.manufacturer,
         photo: syncedPhoto,
         stock: syncedStock,
@@ -1529,6 +1586,8 @@ export default function ProductCatalog() {
           finalPrice: finalP,
           salePrice: baseSalePrice,
           stock: syncedStock,
+          category: pickTabCategory(existing.category, syncedOffer.category),
+          cxEmb: pickTabCxEmb(existing.cxEmb, syncedOffer.cxEmb),
           photo: syncedPhoto || existing.photo,
           discountExpiryDate: syncedOffer.discountExpiryDate || existing.discountExpiryDate
         });
@@ -1547,7 +1606,25 @@ export default function ProductCatalog() {
       const baseSalePrice = normalProd && normalProd.salePrice > 0 ? normalProd.salePrice : (newProd.salePrice > 0 ? newProd.salePrice : newProd.finalPrice);
       const baseFinalPrice = normalProd && normalProd.finalPrice > 0 ? normalProd.finalPrice : (newProd.finalPrice > 0 ? newProd.finalPrice : baseSalePrice);
       const syncedStock = (normalProd?.stock !== undefined && normalProd.stock !== null) ? normalProd.stock : (newProd.stock ?? 999);
-      const syncedPhoto = (normalProd?.photo && normalProd.photo.trim().length > 5) ? normalProd.photo : (newProd.photo || '');
+      const sanitizeNewPhoto = (val?: string | null) => {
+        const s = String(val || '').trim();
+        return /^(https?:\/\/|data:image\/|\/)/i.test(s) ? s : '';
+      };
+      const syncedPhoto = sanitizeNewPhoto(normalProd?.photo) || sanitizeNewPhoto(newProd.photo);
+      const pickNewCategory = (...cats: Array<string | undefined | null>) => {
+        for (const c of cats) {
+          const cleaned = String(c || '').trim();
+          if (cleaned && cleaned.toLowerCase() !== 'geral') return cleaned;
+        }
+        return 'Geral';
+      };
+      const pickNewCxEmb = (...vals: Array<string | number | undefined | null>) => {
+        for (const v of vals) {
+          const cleaned = String(v ?? '').trim();
+          if (cleaned && cleaned !== '0' && cleaned !== '-') return cleaned;
+        }
+        return '';
+      };
 
       const syncedNew: Product = {
         ...newProd,
@@ -1558,7 +1635,8 @@ export default function ProductCatalog() {
         discount: normalProd?.discount !== undefined ? normalProd.discount : newProd.discount,
         type: 'new',
         description: (normalProd?.description && normalProd.description !== 'Produto') ? normalProd.description : newProd.description,
-        category: normalProd?.category || newProd.category,
+        category: pickNewCategory(normalProd?.category, newProd.category),
+        cxEmb: pickNewCxEmb(normalProd?.cxEmb, newProd.cxEmb),
         manufacturer: normalProd?.manufacturer || newProd.manufacturer,
         photo: syncedPhoto,
         stock: syncedStock,
@@ -1571,10 +1649,13 @@ export default function ProductCatalog() {
       }
     });
 
+    const sortByAlphaAZ = (a: Product, b: Product) =>
+      String(a.description || '').localeCompare(String(b.description || ''), 'pt-BR', { sensitivity: 'base', numeric: true });
+
     return {
-      produtos: Array.from(produtosMap.values()),
-      ofertas: Array.from(ofertasMap.values()),
-      lancamentos: Array.from(lancamentosMap.values()),
+      produtos: Array.from(produtosMap.values()).sort(sortByAlphaAZ),
+      ofertas: Array.from(ofertasMap.values()).sort(sortByAlphaAZ),
+      lancamentos: Array.from(lancamentosMap.values()).sort(sortByAlphaAZ),
     };
   }, [products, activeIndustryFilter]);
 
@@ -1582,22 +1663,45 @@ export default function ProductCatalog() {
     if (activeIndustryFilter) {
       return [activeIndustryFilter];
     }
-    const set = new Set<string>();
     const dateRegex = /^\d{4}-\d{2}-\d{2}$/;
+    const mfgVariants = new Map<string, Map<string, number>>();
     tabProductsMap.produtos.forEach(p => {
-      if (p.manufacturer && !dateRegex.test(p.manufacturer)) {
-        set.add(p.manufacturer);
-      }
+      const raw = (p.manufacturer || '').trim();
+      if (!raw || /^#n\/a$/i.test(raw) || dateRegex.test(raw)) return;
+      const norm = raw.toLowerCase();
+      if (!mfgVariants.has(norm)) mfgVariants.set(norm, new Map());
+      const countsMap = mfgVariants.get(norm)!;
+      countsMap.set(raw, (countsMap.get(raw) || 0) + 1);
     });
-    return Array.from(set).sort();
+    const list: string[] = [];
+    mfgVariants.forEach(countsMap => {
+      const best = Array.from(countsMap.entries()).sort((a, b) => {
+        if (b[1] !== a[1]) return b[1] - a[1];
+        const aUpper = a[0] === a[0].toUpperCase() ? 1 : 0;
+        const bUpper = b[0] === b[0].toUpperCase() ? 1 : 0;
+        return bUpper - aUpper;
+      })[0]?.[0];
+      if (best) list.push(best);
+    });
+    return list.sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base' }));
   }, [tabProductsMap, activeIndustryFilter]);
+
+  const manufacturerProductCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    tabProductsMap.produtos.forEach(p => {
+      const norm = (p.manufacturer || '').trim().toLowerCase();
+      if (!norm) return;
+      map.set(norm, (map.get(norm) || 0) + 1);
+    });
+    return map;
+  }, [tabProductsMap]);
 
   const categories = useMemo(() => {
     const set = new Set<string>();
     tabProductsMap.produtos.forEach(p => {
       if (p.category) set.add(p.category);
     });
-    return Array.from(set).sort();
+    return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR', { sensitivity: 'base' }));
   }, [tabProductsMap]);
 
   const counts = useMemo(() => {
@@ -1632,7 +1736,8 @@ export default function ProductCatalog() {
           'in-stock': 'Em Estoque',
           'out-stock': 'Sem Estoque',
           'new': 'Lançamentos',
-          'promotional': 'Promocionais'
+          'promotional': 'Promocionais',
+          'in-cart': 'Resumo (No Carrinho)'
         };
         const stStr = statusFilters.map(s => statusMap[s] || s).join(', ');
         parts.push(`Status: *${stStr}*`);
@@ -1747,9 +1852,9 @@ export default function ProductCatalog() {
           } catch (_) {}
         }
       } else if (isShared && !lidParam) {
-        setSortBy('default');
+        setSortBy('az');
         try {
-          sessionStorage.setItem('CATALOG_SORT_BY', 'default');
+          sessionStorage.setItem('CATALOG_SORT_BY', 'az');
         } catch (_) {}
       }
 
@@ -2140,10 +2245,57 @@ export default function ProductCatalog() {
     };
   }, [cart, cartKey, selectedClient, profile, cartLoaded]);
 
+  const favoriteProductIdSet = useMemo(() => {
+    const set = new Set<string>();
+    favorites.forEach(f => {
+      if (f?.productId) set.add(String(f.productId).trim());
+    });
+    return set;
+  }, [favorites]);
+
+  const lastPurchaseSearchMap = useMemo(() => {
+    return buildLastPurchaseLookup(lastOrders, products);
+  }, [lastOrders, products]);
+
+  const productSearchIndex = useMemo(() => {
+    const map = new Map<Product, ProductSearchEntry>();
+    const indexList = (list: Product[]) => {
+      for (const p of list) {
+        if (!p || map.has(p)) continue;
+        const isFav = favoriteProductIdSet.has(String(p.id).trim());
+        const lp = lastPurchaseSearchMap.get(p.id);
+        map.set(p, buildProductSearchEntry(p, isFav, lp));
+      }
+    };
+    indexList(tabProductsMap.produtos);
+    indexList(tabProductsMap.ofertas);
+    indexList(tabProductsMap.lancamentos);
+    return map;
+  }, [tabProductsMap, favoriteProductIdSet, lastPurchaseSearchMap]);
+
+  const cartFilterSets = useMemo(() => {
+    const ids = new Set<string>();
+    const eans = new Set<string>();
+    cart.forEach(item => {
+      if ((Number(item.quantity) || 0) > 0) {
+        const idClean = String(item.id || '').trim();
+        if (idClean) ids.add(idClean);
+        if (item.ean) {
+          const eanClean = normalizeEAN(item.ean);
+          if (eanClean) eans.add(eanClean);
+        }
+      }
+    });
+    return { ids, eans };
+  }, [cart]);
+
   const filteredProducts = useMemo(() => {
     const currentTabProducts = tabProductsMap[activeTab] || [];
+    const parsedQuery = search.trim() ? parseSmartSearchQuery(search) : null;
+    const hasSearchQuery = Boolean(parsedQuery && parsedQuery.tokens.length > 0);
+    const searchScores = new Map<Product, number>();
 
-    let result = currentTabProducts.filter(p => {
+    const result = currentTabProducts.filter(p => {
       // Manufacturer Filter (Multiple Selection - OR within group)
       if (selectedManufacturers.length > 0 && !selectedManufacturers.some(m => m.trim().toLowerCase() === (p.manufacturer || '').trim().toLowerCase())) return false;
 
@@ -2157,113 +2309,82 @@ export default function ProductCatalog() {
       if (statusFilters.includes('out-stock') && p.stock > 0) return false;
       if (statusFilters.includes('new') && p.type !== 'new') return false;
       if (statusFilters.includes('promotional') && p.type !== 'offer' && p.discount <= 0) return false;
+      if (statusFilters.includes('in-cart')) {
+        const pId = String(p.id || '').trim();
+        const pEan = p.ean ? normalizeEAN(p.ean) : '';
+        if (!cartFilterSets.ids.has(pId) && !(pEan && cartFilterSets.eans.has(pEan))) return false;
+      }
 
       // Price Filter
       if (p.finalPrice < priceRange[0] || p.finalPrice > priceRange[1]) return false;
 
-      // Search Filter
-      if (search) {
-        const query = search.toLowerCase();
-        const priceBr = p.finalPrice.toFixed(2).replace('.', ',');
-        const priceEn = p.finalPrice.toFixed(2);
-        
-        const priceBrWithSymbolSpaced = `r$ ${priceBr}`;
-        const priceBrWithSymbolAttached = `r$${priceBr}`;
-        const priceEnWithSymbolSpaced = `r$ ${priceEn}`;
-        const priceEnWithSymbolAttached = `r$${priceEn}`;
-
-        const salePriceBr = p.salePrice ? p.salePrice.toFixed(2).replace('.', ',') : '';
-        const salePriceEn = p.salePrice ? p.salePrice.toFixed(2) : '';
-        
-        const salePriceBrWithSymbolSpaced = salePriceBr ? `r$ ${salePriceBr}` : '';
-        const salePriceBrWithSymbolAttached = salePriceBr ? `r$${salePriceBr}` : '';
-        const salePriceEnWithSymbolSpaced = salePriceEn ? `r$ ${salePriceEn}` : '';
-        const salePriceEnWithSymbolAttached = salePriceEn ? `r$${salePriceEn}` : '';
-        
-        const combinedText = `
-          ${p.description} 
-          ${p.id} 
-          ${p.ean} 
-          ${p.manufacturer} 
-          ${priceBr} 
-          ${priceEn} 
-          ${priceBrWithSymbolSpaced} 
-          ${priceBrWithSymbolAttached} 
-          ${priceEnWithSymbolSpaced} 
-          ${priceEnWithSymbolAttached} 
-          ${salePriceBr} 
-          ${salePriceEn} 
-          ${salePriceBrWithSymbolSpaced} 
-          ${salePriceBrWithSymbolAttached} 
-          ${salePriceEnWithSymbolSpaced} 
-          ${salePriceEnWithSymbolAttached}
-        `.toLowerCase();
-
-        if (query.includes('%')) {
-          const parts = query.split('%').map(part => part.trim()).filter(part => part.length > 0);
-          return parts.every(part => combinedText.includes(part));
-        } else {
-          return combinedText.includes(query);
-        }
+      // Smart Search Filter (ID, EAN, descrição, marca, categoria/status, preços, desconto, estoque, favoritos, última compra)
+      if (hasSearchQuery && parsedQuery) {
+        const entry =
+          productSearchIndex.get(p) ||
+          buildProductSearchEntry(
+            p,
+            favoriteProductIdSet.has(String(p.id).trim()),
+            lastPurchaseSearchMap.get(p.id)
+          );
+        const score = scoreProductSearch(entry, parsedQuery);
+        if (score <= 0) return false;
+        searchScores.set(p, score);
       }
       
       return true;
     });
 
-    // Advanced Sorting
+    // Advanced Sorting (strict A -> Z alphabetical by default and in A -> Z mode)
     const sortArr = [...result];
-    const isPromoter = profile?.role === 'promotor';
+    const compareAZ = (a: Product, b: Product) =>
+      String(a.description || '').localeCompare(String(b.description || ''), 'pt-BR', { sensitivity: 'base', numeric: true });
 
     switch (sortBy) {
-      case 'price-asc': sortArr.sort((a, b) => a.finalPrice - b.finalPrice); break;
-      case 'price-desc': sortArr.sort((a, b) => b.finalPrice - a.finalPrice); break;
-      case 'discount': sortArr.sort((a, b) => b.discount - a.discount); break;
-      case 'stock': sortArr.sort((a, b) => b.stock - a.stock); break;
-      case 'az': 
-        sortArr.sort((a, b) => {
-          if (isPromoter) {
-            return a.description.localeCompare(b.description);
-          }
-          const aHasStock = a.stock > 0;
-          const bHasStock = b.stock > 0;
-          if (aHasStock && !bHasStock) return -1;
-          if (!aHasStock && bHasStock) return 1;
-          return a.description.localeCompare(b.description);
-        }); 
+      case 'price-asc':
+        sortArr.sort((a, b) => (a.finalPrice - b.finalPrice) || compareAZ(a, b));
         break;
-      case 'za': 
-        sortArr.sort((a, b) => {
-          if (isPromoter) {
-            return b.description.localeCompare(a.description);
-          }
-          const aHasStock = a.stock > 0;
-          const bHasStock = b.stock > 0;
-          if (aHasStock && !bHasStock) return -1;
-          if (!aHasStock && bHasStock) return 1;
-          return b.description.localeCompare(a.description);
-        }); 
+      case 'price-desc':
+        sortArr.sort((a, b) => (b.finalPrice - a.finalPrice) || compareAZ(a, b));
         break;
-      case 'recent': sortArr.sort((a, b) => {
-        const dateA = a.discountExpiryDate ? new Date(a.discountExpiryDate).getTime() : 0;
-        const dateB = b.discountExpiryDate ? new Date(b.discountExpiryDate).getTime() : 0;
-        return dateB - dateA;
-      }); break;
-      default: 
+      case 'discount':
+        sortArr.sort((a, b) => (b.discount - a.discount) || compareAZ(a, b));
+        break;
+      case 'stock':
+        sortArr.sort((a, b) => (b.stock - a.stock) || compareAZ(a, b));
+        break;
+      case 'az':
         sortArr.sort((a, b) => {
-          if (isPromoter) {
-            return a.description.localeCompare(b.description);
+          if (hasSearchQuery) {
+            const scoreDiff = (searchScores.get(b) || 0) - (searchScores.get(a) || 0);
+            if (scoreDiff !== 0) return scoreDiff;
           }
-          const aHasStock = a.stock > 0;
-          const bHasStock = b.stock > 0;
-          if (aHasStock && !bHasStock) return -1;
-          if (!aHasStock && bHasStock) return 1;
-          return a.description.localeCompare(b.description);
+          return compareAZ(a, b);
+        });
+        break;
+      case 'za':
+        sortArr.sort((a, b) => compareAZ(b, a));
+        break;
+      case 'recent':
+        sortArr.sort((a, b) => {
+          const dateA = a.discountExpiryDate ? new Date(a.discountExpiryDate).getTime() : 0;
+          const dateB = b.discountExpiryDate ? new Date(b.discountExpiryDate).getTime() : 0;
+          return (dateB - dateA) || compareAZ(a, b);
+        });
+        break;
+      default:
+        sortArr.sort((a, b) => {
+          if (hasSearchQuery) {
+            const scoreDiff = (searchScores.get(b) || 0) - (searchScores.get(a) || 0);
+            if (scoreDiff !== 0) return scoreDiff;
+          }
+          return compareAZ(a, b);
         });
         break;
     }
 
     return sortArr;
-  }, [tabProductsMap, activeTab, search, selectedManufacturers, selectedCategories, statusFilters, priceRange, sortBy, profile?.role]);
+  }, [tabProductsMap, activeTab, search, selectedManufacturers, selectedCategories, statusFilters, priceRange, sortBy, productSearchIndex, favoriteProductIdSet, lastPurchaseSearchMap, cartFilterSets]);
 
   const displayedProducts = useMemo(() => {
     return filteredProducts.slice(0, displayLimit);
@@ -2563,10 +2684,14 @@ export default function ProductCatalog() {
       );
 
       if (result.success) {
-        toast.success(cleanUrl ? 'Imagem atualizada com sucesso!' : 'Imagem removida com sucesso!', { id: 'update-img' });
+        if (result.cloudOnly) {
+          toast.success(cleanUrl ? 'Imagem atualizada na nuvem com sucesso!' : 'Imagem removida na nuvem com sucesso!', { id: 'update-img' });
+        } else {
+          toast.success(cleanUrl ? 'Imagem atualizada com sucesso!' : 'Imagem removida com sucesso!', { id: 'update-img' });
+        }
         setUpdatingImageProduct(null);
-        // Refresh products in background
-        dataService.getAllProducts().then(data => {
+        // Refresh products in background bypassing 60s local cache
+        dataService.getAllProducts(true).then(data => {
           if (data && data.length > 0) setProducts(data);
         }).catch(console.error);
       } else {
@@ -2680,29 +2805,45 @@ export default function ProductCatalog() {
   const quickOrderProducts = useMemo(() => {
     const productIds = new Set<string>();
     const result: Product[] = [];
-    
-    lastOrders.forEach(order => {
-      order.items.forEach(item => {
-        if (!productIds.has(item.id)) {
-          const p = products.find(prod => prod.id === item.id);
-          if (p) {
-            result.push(p);
-            productIds.add(item.id);
-          }
+    const sortedOrders = [...lastOrders]
+      .filter(o => String(o.status || '').toLowerCase() !== 'cancelado')
+      .sort((a, b) => parseOrderDate(b.date) - parseOrderDate(a.date));
+
+    sortedOrders.forEach(order => {
+      (order.items || []).forEach(item => {
+        const itemId = String(item.id || '').trim();
+        const itemEan = item.ean ? normalizeEAN(item.ean) : '';
+        const p = products.find(prod =>
+          (itemId && String(prod.id).trim() === itemId) ||
+          (itemEan && prod.ean && normalizeEAN(prod.ean) === itemEan)
+        );
+        if (p && !productIds.has(p.id)) {
+          result.push(p);
+          productIds.add(p.id);
         }
       });
     });
-    
+
     return result.slice(0, 10);
   }, [lastOrders, products]);
 
   const soldProductIds = useMemo(() => {
     const ids = new Set<string>();
-    lastOrders.forEach(order => {
-      order.items.forEach(item => ids.add(item.id));
-    });
+    lastOrders
+      .filter(o => String(o.status || '').toLowerCase() !== 'cancelado')
+      .forEach(order => {
+        (order.items || []).forEach(item => {
+          const itemId = String(item.id || '').trim();
+          const itemEan = item.ean ? normalizeEAN(item.ean) : '';
+          if (itemId) ids.add(itemId);
+          if (itemEan) {
+            const matched = products.find(p => p.ean && normalizeEAN(p.ean) === itemEan);
+            if (matched) ids.add(matched.id);
+          }
+        });
+      });
     return ids;
-  }, [lastOrders]);
+  }, [lastOrders, products]);
 
   const offersInCart = useMemo(() => {
     return cart.filter(item => item.type === 'offer').length;
@@ -2731,7 +2872,7 @@ export default function ProductCatalog() {
       drawPDFHeader(doc, {
         subtitle: 'ESPELHO DO PEDIDO',
         orderNumber: orderIdStr,
-        dateTimeStr: new Date(order?.date || Date.now()).toLocaleString('pt-BR'),
+        dateTimeStr: formatOrderDateBR(order?.date || Date.now(), true),
         regionStr: profile?.regional ? getRegionalLabel(profile.regional) : (sharedRegional ? getRegionalLabel(sharedRegional) : 'TERESINA - PI'),
         phoneStr: order?.sellerPhone || shareSellerPhone || profile?.phone || '(86) 99964-7573',
         sellerStr: order?.seller || shareSellerName || profile?.name || 'LEONEL'
@@ -2979,8 +3120,8 @@ export default function ProductCatalog() {
 
       const cleanCnpjStr = (selectedClient?.cnpj || '').replace(/\D/g, '');
 
-      const rawDate = order?.date ? new Date(order.date) : new Date();
-      const orderDate = !isNaN(rawDate.getTime()) ? rawDate : new Date();
+      const parsedTs = order?.date ? parseOrderDate(order.date) : Date.now();
+      const orderDate = new Date(parsedTs > 0 ? parsedTs : Date.now());
       const dayStr = String(orderDate.getDate()).padStart(2, '0');
       const monthStr = String(orderDate.getMonth() + 1).padStart(2, '0');
       const yearStr = String(orderDate.getFullYear());
@@ -3242,7 +3383,7 @@ export default function ProductCatalog() {
       const orderIdStr = digitsOnly.length >= 5 ? `PED${digitsOnly}` : 'PED1785350359114';
 
       const metaRow = worksheet.addRow([
-        `Nº do Pedido: ${orderIdStr}`, '', '', '', '', '', '', '', `Data: ${new Date(order?.date || Date.now()).toLocaleString('pt-BR')}`
+        `Nº do Pedido: ${orderIdStr}`, '', '', '', '', '', '', '', `Data: ${formatOrderDateBR(order?.date || Date.now(), true)}`
       ]);
       worksheet.mergeCells(`A4:E4`);
       worksheet.mergeCells(`I4:J4`);
@@ -3666,8 +3807,8 @@ export default function ProductCatalog() {
 
       const cleanCnpjStr = (selectedClient?.cnpj || '').replace(/\D/g, '');
 
-      const rawDate = order?.date ? new Date(order.date) : new Date();
-      const orderDate = !isNaN(rawDate.getTime()) ? rawDate : new Date();
+      const parsedTs = order?.date ? parseOrderDate(order.date) : Date.now();
+      const orderDate = new Date(parsedTs > 0 ? parsedTs : Date.now());
       const dayStr = String(orderDate.getDate()).padStart(2, '0');
       const monthStr = String(orderDate.getMonth() + 1).padStart(2, '0');
       const yearStr = String(orderDate.getFullYear());
@@ -3818,6 +3959,7 @@ export default function ProductCatalog() {
     const orderData: Omit<Order, 'id'> = {
       date: new Date().toISOString(),
       clientId: selectedClient?.id || sharedClientId || 'CLIENTE_LINK',
+      clientCnpj: selectedClient?.cnpj || sharedClientCnpj || '',
       clientName: finalClientName,
       email: selectedClient?.email || profile?.email || '',
       seller: shareSellerName || profile?.name || 'Vendedor',
@@ -3847,6 +3989,7 @@ export default function ProductCatalog() {
       toast.success('Pedido registrado com sucesso!', { id: 'checkout' });
       
       setLastOrder(finalOrder);
+      setLastOrders(prev => [finalOrder, ...prev.filter(o => o.id !== finalOrder.id)]);
       setLastOrderItems(enrichedCart);
       setShowOrderSuccess(true);
 
@@ -4061,8 +4204,9 @@ export default function ProductCatalog() {
           {/* Star Logo */}
           <button 
             type="button"
-            onClick={() => {
+            onClick={async () => {
               if (profile && !profile.uid.startsWith('guest_') && profile.role !== 'cliente') {
+                await setSelectedClient(null);
                 navigate('/');
               } else {
                 navigate('/login');
@@ -4191,6 +4335,21 @@ export default function ProductCatalog() {
               </motion.button>
             )}
 
+            {/* Quick App Update Button */}
+            <motion.button
+              whileHover={{ scale: 1.05 }}
+              whileTap={{ scale: 0.95 }}
+              onClick={async () => {
+                toast.loading('Atualizando aplicativo...', { id: 'manual-app-update' });
+                await applyHardAppUpdate();
+              }}
+              className="p-2 sm:px-3 sm:py-2 bg-white/20 hover:bg-white/30 text-white rounded-full font-bold text-xs flex items-center gap-1.5 transition-all shadow-sm border border-white/20 cursor-pointer"
+              title="Limpar cache e atualizar para a versão mais recente"
+            >
+              <RefreshCw size={16} />
+              <span className="hidden md:inline">Atualizar</span>
+            </motion.button>
+
             {/* Shopping Cart button - displays total order value */}
             <motion.button 
               whileHover={{ scale: 1.05 }}
@@ -4293,14 +4452,16 @@ export default function ProductCatalog() {
               ) : (
                 <div className="space-y-2 max-h-[320px] overflow-y-auto pr-1.5">
                   {manufacturers.map(m => {
-                    const isSelected = selectedManufacturers.includes(m);
+                    const mNorm = m.trim().toLowerCase();
+                    const isSelected = selectedManufacturers.some(x => x.trim().toLowerCase() === mNorm);
                     const logoUrl = getManufacturerLogo(m);
+                    const itemCount = manufacturerProductCounts.get(mNorm) || 0;
                     return (
                       <button
-                        key={m}
+                        key={mNorm}
                         onClick={() => {
                           if (isSelected) {
-                            setSelectedManufacturers(prev => prev.filter(x => x !== m));
+                            setSelectedManufacturers(prev => prev.filter(x => x.trim().toLowerCase() !== mNorm));
                           } else {
                             setSelectedManufacturers(prev => [...prev, m]);
                           }
@@ -4334,7 +4495,7 @@ export default function ProductCatalog() {
                             {m}
                           </p>
                           <p className="text-[9px] text-gray-400 font-medium">
-                            {products.filter(p => p.manufacturer === m).length} itens
+                            {itemCount} itens
                           </p>
                         </div>
                         <div className={cn(
@@ -4406,6 +4567,7 @@ export default function ProductCatalog() {
               </div>
               <div className="space-y-1.5">
                 {[
+                  { id: 'in-cart', label: `🛒 Resumo (${cartFilterSets.ids.size} no carrinho)`, icon: ShoppingCart },
                   { id: 'discount', label: '🏷️ Com Desconto', icon: Flame },
                   { id: 'no-discount', label: '📦 Preço Regular', icon: Package },
                   { id: 'in-stock', label: '✅ Em Estoque', icon: CheckCircle2 },
@@ -4463,7 +4625,7 @@ export default function ProductCatalog() {
                   <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" size={18} />
                   <input 
                     type="search" 
-                    placeholder="Buscar produto por nome, código ou descrição..." 
+                    placeholder="Buscar por nome, código, EAN, marca, categoria, preço..." 
                     value={searchInputValue} 
                     onChange={(e) => setSearchInputValue(e.target.value)}
                     className={cn(
@@ -4512,14 +4674,15 @@ export default function ProductCatalog() {
               {!activeIndustryFilter && (
                 <div className="lg:hidden w-full overflow-x-auto pb-2 scrollbar-none flex gap-3">
                   {manufacturers.map(m => {
-                    const isSelected = selectedManufacturers.includes(m);
+                    const mNorm = m.trim().toLowerCase();
+                    const isSelected = selectedManufacturers.some(x => x.trim().toLowerCase() === mNorm);
                     const logoUrl = getManufacturerLogo(m);
                     return (
                       <button
-                        key={m}
+                        key={mNorm}
                         onClick={() => {
                           if (isSelected) {
-                            setSelectedManufacturers(prev => prev.filter(x => x !== m));
+                            setSelectedManufacturers(prev => prev.filter(x => x.trim().toLowerCase() !== mNorm));
                           } else {
                             setSelectedManufacturers(prev => [...prev, m]);
                           }
@@ -4562,8 +4725,39 @@ export default function ProductCatalog() {
                 >
                   <Download size={14} /> CATALOGO PDF
                 </motion.button>
+
+                <motion.button
+                  whileHover={{ scale: 1.03 }}
+                  whileTap={{ scale: 0.96 }}
+                  type="button"
+                  onClick={() => {
+                    setStatusFilters(prev =>
+                      prev.includes('in-cart') ? prev.filter(x => x !== 'in-cart') : [...prev, 'in-cart']
+                    );
+                  }}
+                  className={cn(
+                    "border rounded-xl px-3.5 py-2.5 text-xs font-bold flex items-center gap-1.5 transition-all shadow-sm cursor-pointer shrink-0",
+                    statusFilters.includes('in-cart')
+                      ? "bg-orange-600 border-orange-600 text-white shadow-orange-600/25"
+                      : "bg-white dark:bg-[#1E1E1E] border-gray-200 dark:border-gray-800 text-gray-700 dark:text-gray-200 hover:border-orange-500/50"
+                  )}
+                  title="Resumo: mostrar apenas os produtos que estão no carrinho"
+                >
+                  <ShoppingCart size={14} className={statusFilters.includes('in-cart') ? "text-white" : "text-orange-600"} />
+                  <span>Resumo</span>
+                  <span className={cn(
+                    "px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none",
+                    statusFilters.includes('in-cart')
+                      ? "bg-white/20 text-white"
+                      : cartFilterSets.ids.size > 0
+                        ? "bg-orange-100 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300"
+                        : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
+                  )}>
+                    {cartFilterSets.ids.size}
+                  </span>
+                </motion.button>
                 
-                <div className="flex-1 flex gap-2 relative">
+                <div className="flex-1 min-w-[140px] flex gap-2 relative">
                    <div className="relative flex-1 group">
                      <button 
                       onClick={() => setIsSortOpen(!isSortOpen)}
@@ -4595,17 +4789,27 @@ export default function ProductCatalog() {
                             className="absolute top-full left-0 right-0 mt-2 bg-white dark:bg-[#1E1E1E] border border-gray-100 dark:border-gray-800 rounded-2xl shadow-xl z-[70] overflow-hidden p-1.5"
                           >
                             {[
+                              { id: 'in-cart', label: `Resumo (No Carrinho • ${cartFilterSets.ids.size})`, icon: '🛒', color: 'text-orange-600 bg-orange-50' },
                               { id: 'price-asc', label: 'Menor preço', icon: '$', color: 'text-green-600 bg-green-50' },
                               { id: 'price-desc', label: 'Maior preço', icon: '💰', color: 'text-orange-600 bg-orange-50' },
                               { id: 'discount', label: 'Maior desconto', icon: '🏷️', color: 'text-yellow-600 bg-yellow-50' },
                               { id: 'only-discount', label: 'Apenas Descontos', icon: '🎯', color: 'text-pink-600 bg-pink-50' },
                               { id: 'stock', label: 'Maior estoque', icon: '📦', color: 'text-amber-700 bg-amber-50' },
                               { id: 'az', label: 'A → Z', icon: 'abc', color: 'text-blue-600 bg-blue-50' },
-                            ].map((item) => (
+                            ].map((item) => {
+                              const isActiveItem =
+                                (item.id === 'in-cart' && statusFilters.includes('in-cart')) ||
+                                (item.id === 'only-discount' && statusFilters.includes('discount') && sortBy === 'discount') ||
+                                (item.id !== 'in-cart' && item.id !== 'only-discount' && sortBy === item.id);
+                              return (
                               <button
                                 key={item.id}
                                 onClick={() => {
-                                  if (item.id === 'only-discount') {
+                                  if (item.id === 'in-cart') {
+                                    setStatusFilters(prev =>
+                                      prev.includes('in-cart') ? prev.filter(x => x !== 'in-cart') : [...prev, 'in-cart']
+                                    );
+                                  } else if (item.id === 'only-discount') {
                                     if (!statusFilters.includes('discount')) setStatusFilters(prev => [...prev, 'discount']);
                                     setSortBy('discount');
                                   } else {
@@ -4614,16 +4818,20 @@ export default function ProductCatalog() {
                                   setIsSortOpen(false);
                                 }}
                                 className={cn(
-                                  "w-full flex items-center gap-3 p-3 rounded-xl text-xs font-bold transition-all hover:bg-gray-50 dark:hover:bg-gray-800/50",
-                                  sortBy === item.id && "bg-orange-50 dark:bg-orange-900/10 text-orange-600"
+                                  "w-full flex items-center justify-between gap-3 p-3 rounded-xl text-xs font-bold transition-all hover:bg-gray-50 dark:hover:bg-gray-800/50",
+                                  isActiveItem && "bg-orange-50 dark:bg-orange-900/10 text-orange-600"
                                 )}
                               >
-                                <span className={cn("w-8 h-8 rounded-lg flex items-center justify-center font-black", item.color)}>
-                                  {item.icon}
-                                </span>
-                                {item.label}
+                                <div className="flex items-center gap-3">
+                                  <span className={cn("w-8 h-8 rounded-lg flex items-center justify-center font-black", item.color)}>
+                                    {item.icon}
+                                  </span>
+                                  <span>{item.label}</span>
+                                </div>
+                                {isActiveItem && <Check size={14} className="text-orange-600 shrink-0" />}
                               </button>
-                            ))}
+                              );
+                            })}
                           </motion.div>
                         </>
                       )}
@@ -4674,7 +4882,7 @@ export default function ProductCatalog() {
                   ))}
                   {statusFilters.map(s => (
                     <motion.div initial={{ opacity: 0, x: -10 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -10 }} key={s} className="bg-green-100 text-green-700 px-3 py-1.5 rounded-full text-[10px] font-black uppercase flex items-center gap-1.5 shadow-sm">
-                      {s === 'discount' ? 'Com Desconto' : s === 'no-discount' ? 'Sem Desconto' : s === 'in-stock' ? 'Em Estoque' : s === 'out-stock' ? 'Sem Estoque' : s === 'new' ? 'Lançamento' : 'Promocional'} 
+                      {s === 'discount' ? 'Com Desconto' : s === 'no-discount' ? 'Sem Desconto' : s === 'in-stock' ? 'Em Estoque' : s === 'out-stock' ? 'Sem Estoque' : s === 'new' ? 'Lançamento' : s === 'in-cart' ? 'Resumo (No Carrinho)' : 'Promocional'} 
                       {!isSharedLinkMode && <X size={12} className="cursor-pointer" onClick={() => setStatusFilters(prev => prev.filter(x => x !== s))} />}
                     </motion.div>
                   ))}
@@ -4686,7 +4894,7 @@ export default function ProductCatalog() {
             </div>
 
             {/* Active Industry & Filter Banner - Ultra Slim & Compact */}
-            {(activeIndustryFilter || selectedManufacturers.length > 0 || statusFilters.length > 0 || (sortBy && sortBy !== 'default')) && (
+            {(activeIndustryFilter || selectedManufacturers.length > 0 || statusFilters.length > 0 || (sortBy && sortBy !== 'default' && sortBy !== 'az')) && (
               <motion.div 
                 initial={{ opacity: 0, y: -4 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -4715,10 +4923,10 @@ export default function ProductCatalog() {
                     )}
                     {statusFilters.length > 0 && (
                       <span className="text-[10px] text-amber-200 font-bold truncate hidden md:inline">
-                        • {statusFilters.map(s => s === 'discount' ? 'Com Desconto' : s === 'no-discount' ? 'Preço Regular' : s === 'in-stock' ? 'Em Estoque' : s === 'out-stock' ? 'Sem Estoque' : s === 'new' ? 'Lançamentos' : 'Promocionais').join(' • ')}
+                        • {statusFilters.map(s => s === 'discount' ? 'Com Desconto' : s === 'no-discount' ? 'Preço Regular' : s === 'in-stock' ? 'Em Estoque' : s === 'out-stock' ? 'Sem Estoque' : s === 'new' ? 'Lançamentos' : s === 'in-cart' ? 'Resumo (No Carrinho)' : 'Promocionais').join(' • ')}
                       </span>
                     )}
-                    {sortBy && sortBy !== 'default' && (
+                    {sortBy && sortBy !== 'default' && sortBy !== 'az' && (
                       <span className="text-[10px] text-amber-200 font-medium truncate hidden lg:inline">
                         • {sortBy === 'discount' ? 'Maior Desconto' : sortBy === 'price-asc' ? 'Menor Preço' : sortBy === 'price-desc' ? 'Maior Preço' : sortBy === 'stock' ? 'Maior Estoque' : ''}
                       </span>
@@ -4751,7 +4959,7 @@ export default function ProductCatalog() {
                         setSelectedManufacturers([]);
                         setActiveIndustryFilter(null);
                         setStatusFilters([]);
-                        setSortBy('default');
+                        setSortBy('az');
                         window.history.pushState({}, '', window.location.pathname);
                       }}
                       className="p-1 bg-white/10 hover:bg-white/20 text-white rounded-lg text-xs transition-all cursor-pointer ml-0.5"
@@ -4779,14 +4987,32 @@ export default function ProductCatalog() {
                   {[...Array(10)].map((_, i) => <div key={i} className="bg-white dark:bg-[#1E1E1E] rounded-2xl overflow-hidden shadow-sm animate-pulse h-64" />)}
                 </div>
               ) : filteredProducts.length === 0 ? (
-                <div className="text-center py-20 text-gray-500"><Package size={48} className="mx-auto mb-4" /><p>Nenhum produto encontrado.</p></div>
+                <div className="text-center py-20 text-gray-500 space-y-3">
+                  <Package size={48} className="mx-auto mb-2" />
+                  <p className="font-bold text-gray-700 dark:text-gray-300">
+                    {statusFilters.includes('in-cart')
+                      ? (cartFilterSets.ids.size === 0
+                          ? 'Nenhum produto adicionado ao carrinho ainda.'
+                          : 'Nenhum produto do carrinho corresponde aos outros filtros ativos.')
+                      : 'Nenhum produto encontrado.'}
+                  </p>
+                  {statusFilters.includes('in-cart') && (
+                    <button
+                      type="button"
+                      onClick={() => setStatusFilters(prev => prev.filter(x => x !== 'in-cart'))}
+                      className="px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-700 text-white text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      Mostrar todos os produtos
+                    </button>
+                  )}
+                </div>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 sm:gap-4">
                   {displayedProducts.map((p) => {
                     const cartItem = cart.find(item => item.id === p.id);
                     return (
                       <ProductCard
-                        key={p.id}
+                        key={getProductKey(p)}
                         product={p}
                         cartQuantity={cartItem?.quantity || 0}
                         isFavorite={isFavorite(p.id)}
@@ -4983,7 +5209,7 @@ export default function ProductCatalog() {
                     const hasStock = p.stock > 0;
                     
                     return (
-                      <div key={p.id} className={cn(
+                      <div key={getProductKey(p)} className={cn(
                         "relative flex gap-4 p-4 bg-white dark:bg-[#1E1E1E] rounded-2xl border-2 transition-all group",
                         inCart ? "border-orange-500 bg-orange-50/20" : "border-transparent hover:border-gray-200"
                       )}>
@@ -5999,13 +6225,38 @@ export default function ProductCatalog() {
                     {(() => {
                       const lastPurchase = (() => {
                         if (!product || !lastOrders || lastOrders.length === 0) return null;
-                        const sorted = [...lastOrders].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+                        const stripZeros = (v?: any) => String(v || '').trim().replace(/^0+/, '');
+                        const normText = (v?: any) => String(v || '').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+                        const prodIdClean = String(product.id || '').trim();
+                        const prodIdNoZero = stripZeros(prodIdClean);
+                        const prodEanNorm = product.ean ? normalizeEAN(product.ean) : '';
+                        const prodEanNoZero = stripZeros(String(product.ean || '').replace(/\D/g, ''));
+                        const prodDescNorm = normText(product.description);
+
+                        const sorted = [...lastOrders]
+                          .filter(o => String(o.status || '').toLowerCase() !== 'cancelado')
+                          .sort((a, b) => {
+                            const diff = parseOrderDate(b.date) - parseOrderDate(a.date);
+                            if (diff !== 0) return diff;
+                            return String(b.id || '').localeCompare(String(a.id || ''));
+                          });
+
                         for (const order of sorted) {
                           if (!order.items || !Array.isArray(order.items)) continue;
-                          const found = order.items.find(i => 
-                            (i.id && String(i.id).trim() === String(product.id).trim()) || 
-                            (product.ean && i.ean && String(i.ean).trim() === String(product.ean).trim())
-                          );
+                          const found = order.items.find(i => {
+                            const iId = String(i.id || '').trim();
+                            const iIdNoZero = stripZeros(iId);
+                            const iEanNorm = i.ean ? normalizeEAN(i.ean) : '';
+                            const iEanNoZero = stripZeros(String(i.ean || '').replace(/\D/g, ''));
+                            const iDescNorm = normText(i.description);
+
+                            if (prodIdClean && iId && (iId === prodIdClean || (prodIdNoZero && iIdNoZero === prodIdNoZero))) return true;
+                            if (prodEanNorm && iEanNorm && iEanNorm === prodEanNorm) return true;
+                            if (prodEanNoZero.length >= 6 && iEanNoZero === prodEanNoZero) return true;
+                            if (prodDescNorm.length > 5 && iDescNorm && iDescNorm === prodDescNorm) return true;
+                            return false;
+                          });
                           if (found && found.quantity > 0) {
                             const finalPrice = Number(found.finalPrice || 0) || Number(product.finalPrice || 0);
                             const itemSalePrice = Number(found.salePrice || 0);
@@ -6037,13 +6288,7 @@ export default function ProductCatalog() {
                       })();
 
                       const formatDate = (dateStr: string) => {
-                        try {
-                          const d = new Date(dateStr);
-                          if (isNaN(d.getTime())) return dateStr;
-                          return d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric' });
-                        } catch (e) {
-                          return dateStr;
-                        }
+                        return formatOrderDateBR(dateStr);
                       };
 
                       if (lastPurchase) {
@@ -6122,18 +6367,36 @@ export default function ProductCatalog() {
                       </div>
 
                       {/* Product Title / Description */}
-                      <div className="space-y-1">
+                      <div className="space-y-1.5">
                         <h2 className="text-xl sm:text-2xl font-black text-gray-900 dark:text-white leading-tight">
                           {product.description}
                         </h2>
-                        {product.manufacturer && (
-                          <p className="text-xs font-bold text-gray-500 uppercase tracking-wider">
-                            Marca: {product.manufacturer}
-                          </p>
+                        {(product.manufacturer || product.category || product.cxEmb) && (
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                            {product.manufacturer && (
+                              <span className="text-xs font-bold text-gray-500 dark:text-gray-400 uppercase tracking-wider">
+                                Marca: {product.manufacturer}
+                              </span>
+                            )}
+                            {product.manufacturer && (product.category || product.cxEmb) && (
+                              <span className="text-gray-300 dark:text-gray-700 text-xs font-bold">•</span>
+                            )}
+                            {product.category && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider bg-orange-50 dark:bg-orange-950/30 text-orange-600 dark:text-orange-400 border border-orange-200/70 dark:border-orange-800/40">
+                                Categoria: {product.category}
+                              </span>
+                            )}
+                            {product.cxEmb && String(product.cxEmb).trim() && String(product.cxEmb).trim() !== '0' && (
+                              <span
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold uppercase tracking-wider bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 border border-blue-200/70 dark:border-blue-800/40"
+                                title="Quantidade de unidades na caixa fechada"
+                              >
+                                <Package size={12} className="shrink-0" />
+                                CX EMB: {/^\d+$/.test(String(product.cxEmb).trim()) ? `${String(product.cxEmb).trim()} UN` : String(product.cxEmb).trim().toUpperCase()}
+                              </span>
+                            )}
+                          </div>
                         )}
-                        <p className="text-xs font-medium text-orange-600 dark:text-orange-400">
-                          Categoria: {product.category}
-                        </p>
                       </div>
 
                       {/* Prices panel */}
@@ -6408,6 +6671,7 @@ export default function ProductCatalog() {
                   <h4 className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">Status do Produto</h4>
                   <div className="grid grid-cols-1 gap-3">
                     {[
+                      { id: 'in-cart', label: `🛒 Resumo (${cartFilterSets.ids.size} no carrinho)`, icon: ShoppingCart },
                       { id: 'discount', label: '🏷️ Com Desconto', icon: Flame },
                       { id: 'no-discount', label: '📦 Preço Regular', icon: Package },
                       { id: 'in-stock', label: '✅ Em Estoque', icon: CheckCircle2 },
@@ -6501,10 +6765,11 @@ export default function ProductCatalog() {
                   </div>
                   <div className="grid grid-cols-1 gap-2">
                     {manufacturers.map(m => {
-                      const isSelected = selectedManufacturers.includes(m);
+                      const mNorm = m.trim().toLowerCase();
+                      const isSelected = selectedManufacturers.some(x => x.trim().toLowerCase() === mNorm);
                       const logoUrl = getManufacturerLogo(m);
                       return (
-                        <label key={m} className={cn(
+                        <label key={mNorm} className={cn(
                           "flex items-center justify-between p-2 rounded-2xl cursor-pointer border transition-all",
                           isSelected 
                             ? "bg-orange-50 dark:bg-orange-900/10 border-orange-200" 
@@ -6532,7 +6797,7 @@ export default function ProductCatalog() {
                             checked={isSelected}
                             onChange={(e) => {
                               if (e.target.checked) setSelectedManufacturers(prev => [...prev, m]);
-                              else setSelectedManufacturers(prev => prev.filter(x => x !== m));
+                              else setSelectedManufacturers(prev => prev.filter(x => x.trim().toLowerCase() !== mNorm));
                             }}
                             className="w-4 h-4 rounded border-gray-300 text-orange-600 focus:ring-orange-500/20"
                           />
@@ -6739,7 +7004,7 @@ export default function ProductCatalog() {
                     <option value="TODAS">🌐 TODAS AS INDÚSTRIAS (Catálogo Completo)</option>
                     {manufacturers.map(m => (
                       <option key={m} value={m}>
-                        🏭 {m} ({products.filter(p => p.manufacturer === m).length} itens)
+                        🏭 {m} ({manufacturerProductCounts.get(m.trim().toLowerCase()) || 0} itens)
                       </option>
                     ))}
                   </select>
