@@ -359,6 +359,7 @@ apiRouter.get("/proxy-image", async (req, res) => {
   const ean = (req.query.ean as string) || "";
   const desc = (req.query.desc as string) || "";
   const mfg = (req.query.mfg as string) || "";
+  const strict = req.query.strict === "1" || req.query.strict === "true";
 
   const cleanEan = ean.replace(/\D/g, "");
   const normWords = desc.toLowerCase().replace(/[^a-z0-9]/g, " ").split(/\s+/).filter(w => w.length > 2);
@@ -461,7 +462,10 @@ apiRouter.get("/proxy-image", async (req, res) => {
       });
 
       if (response.status === 200 && response.data && response.data.length > 100) {
-        const contentType = response.headers["content-type"] || "image/jpeg";
+        const contentType = String(response.headers["content-type"] || "image/jpeg").toLowerCase();
+        if (!contentType.startsWith("image/")) {
+          return false;
+        }
         res.setHeader("Content-Type", contentType);
         res.setHeader("Cache-Control", "public, max-age=86400, stale-while-revalidate=604800");
         res.send(Buffer.from(response.data));
@@ -488,16 +492,33 @@ apiRouter.get("/proxy-image", async (req, res) => {
       if (ok) return;
     }
 
-    // 3. Try Open Food Facts by EAN if available
+    // 3. Try Bluesoft Cosmos CDN by EAN if available
     if (cleanEan && cleanEan.length >= 7) {
-      const offUrl = `https://images.openfoodfacts.org/images/products/${cleanEan}/1.jpg`;
-      try {
-        const ok = await fetchAndSendImage(offUrl);
-        if (ok) return;
-      } catch {}
+      const cosmosUrl = `https://cdn-cosmos.bluesoft.com.br/products/${cleanEan}`;
+      if (cosmosUrl !== rawUrl) {
+        try {
+          const ok = await fetchAndSendImage(cosmosUrl);
+          if (ok) return;
+        } catch {}
+      }
     }
 
-    // 4. Return SVG fallback badge rather than 502 error so browser/canvas renders gracefully
+    // 4. Try Open Food Facts by EAN if available
+    if (cleanEan && cleanEan.length >= 7) {
+      const offUrl = `https://images.openfoodfacts.org/images/products/${cleanEan}/1.jpg`;
+      if (offUrl !== rawUrl) {
+        try {
+          const ok = await fetchAndSendImage(offUrl);
+          if (ok) return;
+        } catch {}
+      }
+    }
+
+    if (strict) {
+      return res.status(404).json({ error: "Image not found" });
+    }
+
+    // 5. Return SVG fallback badge rather than 502 error so browser/canvas renders gracefully
     const titleText = (desc || mfg || 'PRODUTO').slice(0, 32).toUpperCase();
     const subText = (mfg || 'VENDAS HBN1').slice(0, 24).toUpperCase();
     const cleanEanText = cleanEan ? `EAN: ${cleanEan}` : '';
@@ -518,6 +539,9 @@ apiRouter.get("/proxy-image", async (req, res) => {
     return res.send(Buffer.from(svg));
   } catch (err: any) {
     console.warn("Proxy image error:", err.message);
+    if (strict) {
+      return res.status(404).json({ error: "Image proxy error" });
+    }
     // Even on catastrophic error, return clean SVG instead of breaking UI
     const titleText = (desc || 'PRODUTO').slice(0, 30);
     const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300" viewBox="0 0 300 300"><rect width="300" height="300" fill="#f8fafc"/><text x="150" y="150" font-family="sans-serif" font-size="12" fill="#94a3b8" text-anchor="middle">${titleText}</text></svg>`;
@@ -2571,7 +2595,7 @@ function readCurrentVersionMetadata(): { version: string; buildTime: number } {
   const distPath = path.join(process.cwd(), 'dist', 'version.json');
   const pubPath = path.join(process.cwd(), 'public', 'version.json');
 
-  let version = "2.5.14";
+  let version = "2.5.15";
   let buildTime = 0;
 
   // In production, dist/version.json matches the compiled bundle; in dev, public/version.json reflects the active dev build

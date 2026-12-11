@@ -14,26 +14,38 @@ export interface GenerateCardOptions {
 export async function loadCanvasImage(url: string): Promise<HTMLImageElement | null> {
   if (!url) return null;
 
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'anonymous';
-
-    img.onload = () => resolve(img);
-    img.onerror = () => {
-      // If direct load fails (CORS), try loading through local proxy
-      if (!url.includes('/api/proxy-image') && !url.startsWith('data:')) {
-        const proxyImg = new Image();
-        proxyImg.crossOrigin = 'anonymous';
-        proxyImg.onload = () => resolve(proxyImg);
-        proxyImg.onerror = () => resolve(null);
-        proxyImg.src = `/api/proxy-image?url=${encodeURIComponent(url)}`;
-      } else {
+  const tryLoad = (src: string) =>
+    new Promise<HTMLImageElement | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      const timer = setTimeout(() => resolve(null), 4000);
+      img.onload = () => {
+        clearTimeout(timer);
+        resolve(img);
+      };
+      img.onerror = () => {
+        clearTimeout(timer);
         resolve(null);
-      }
-    };
+      };
+      img.src = src;
+    });
 
-    img.src = url;
-  });
+  const direct = await tryLoad(url);
+  if (direct) return direct;
+
+  if (!url.includes('/api/proxy-image') && !url.startsWith('data:')) {
+    const proxied = await tryLoad(`/api/proxy-image?url=${encodeURIComponent(url)}&strict=1`);
+    if (proxied) return proxied;
+
+    if (!url.includes('weserv.nl') && !url.includes('wsrv.nl')) {
+      const weserv = await tryLoad(
+        `https://images.weserv.nl/?url=${encodeURIComponent(url)}&output=jpg&q=90&bg=white`
+      );
+      if (weserv) return weserv;
+    }
+  }
+
+  return null;
 }
 
 /**

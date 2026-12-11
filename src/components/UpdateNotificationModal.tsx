@@ -12,7 +12,7 @@ const RUNNING_BUILD_TIME = (typeof __APP_BUILD_TIME__ !== 'undefined' && Number(
 
 const RUNNING_VERSION = (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__)
   ? __APP_VERSION__
-  : '2.5.14';
+  : '2.5.15';
 
 export default function UpdateNotificationModal() {
   const [hasUpdate, setHasUpdate] = useState(false);

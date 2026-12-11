@@ -84,24 +84,38 @@ export async function urlToDataUrl(url: string): Promise<string> {
   if (!url) return '';
   if (url.startsWith('data:')) return url;
   
+  const readImageBlob = async (res: Response | null): Promise<string | null> => {
+    if (!res || !res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (ct && !ct.startsWith('image/')) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size < 50 || (blob.type && !blob.type.toLowerCase().startsWith('image/'))) {
+      return null;
+    }
+    return new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = reader.result as string;
+        resolve(result && result.startsWith('data:image/') ? result : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+  };
+
   try {
     // Try direct fetch first
-    let res = await fetch(url, { mode: 'cors' }).catch(() => null);
-    
+    let dataUrl = await readImageBlob(await fetch(url, { mode: 'cors' }).catch(() => null));
+    if (dataUrl) return dataUrl;
+
     // Fallback through proxy-image if blocked
-    if (!res || !res.ok) {
-      res = await fetch(`/api/proxy-image?url=${encodeURIComponent(url)}`).catch(() => null);
-    }
-    
-    if (res && res.ok) {
-      const blob = await res.blob();
-      return new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onloadend = () => resolve(reader.result as string || url);
-        reader.onerror = () => resolve(url);
-        reader.readAsDataURL(blob);
-      });
-    }
+    dataUrl = await readImageBlob(await fetch(`/api/proxy-image?url=${encodeURIComponent(url)}&strict=1`).catch(() => null));
+    if (dataUrl) return dataUrl;
+
+    // Fallback through images.weserv.nl for static/Cloudflare environments without local proxy
+    const weservUrl = `https://images.weserv.nl/?url=${encodeURIComponent(url)}&output=jpg&q=85&bg=white`;
+    dataUrl = await readImageBlob(await fetch(weservUrl, { mode: 'cors' }).catch(() => null));
+    if (dataUrl) return dataUrl;
   } catch (e) {
     console.warn('urlToDataUrl conversion error:', e);
   }

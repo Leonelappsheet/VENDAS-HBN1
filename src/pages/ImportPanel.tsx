@@ -34,7 +34,7 @@ import pdfjsWorker from 'pdfjs-dist/build/pdf.worker.mjs?url';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import ExcelJS from 'exceljs';
-import { preloadProductThumbnails } from '../utils/imageExportHelper';
+import { createCanvasFallbackImage, normalizeEANKey, preloadProductThumbnails } from '../utils/imageExportHelper';
 import { findBestMatchingClient, formatCNPJ, normalizeCNPJDigits } from '../utils/clientMatcher';
 import { findBestMatchingProduct, findProductByBarcodeOrCode, extractBarcodeFromToken } from '../utils/productMatcher';
 import { recognizeOrderWithLocalOcr, parseFlexibleAmFarmaOcrLine, parseOcrOrderText } from '../utils/localOrderOcr';
@@ -2744,7 +2744,9 @@ export default function ImportPanel() {
                 item.product?.id ? String(item.product.id).trim() : '',
                 item.id ? String(item.id).trim() : '',
                 item.product?.ean ? String(item.product.ean).trim() : '',
+                item.product?.ean ? normalizeEANKey(item.product.ean) : '',
                 item.ean ? String(item.ean).trim() : '',
+                item.ean ? normalizeEANKey(item.ean) : '',
                 item.code ? String(item.code).trim() : '',
                 item.description ? String(item.description).trim() : '',
                 item.product?.description ? String(item.product.description).trim() : '',
@@ -2752,13 +2754,20 @@ export default function ImportPanel() {
               ];
               let imgData: string | null = null;
               for (const k of keyCandidates) {
-                if (k && thumbnails[k]) {
-                  imgData = thumbnails[k];
+                const candidate = k ? thumbnails[k] : '';
+                if (candidate && candidate.startsWith('data:image/')) {
+                  imgData = candidate;
                   break;
                 }
               }
+              if (!imgData) {
+                imgData = createCanvasFallbackImage(
+                  item.description || item.product?.description || 'PRODUTO',
+                  item.manufacturer || item.product?.manufacturer || 'VENDAS HBN1'
+                );
+              }
 
-              if (imgData) {
+              if (imgData && imgData.startsWith('data:image/')) {
                 try {
                   doc.setFillColor(255, 255, 255);
                   doc.setDrawColor(226, 232, 240);
@@ -3011,6 +3020,7 @@ export default function ImportPanel() {
           statusLabel
         ]);
 
+        row.height = 36;
         row.font = { size: 8.5 };
         row.alignment = { vertical: 'middle' };
 
@@ -3031,6 +3041,51 @@ export default function ImportPanel() {
           statusCell.font = { bold: true, color: { argb: 'FFEAB308' } };
         } else {
           statusCell.font = { bold: true, color: { argb: 'FFDC2626' } };
+        }
+
+        const keyCandidates = [
+          item.product?.id ? String(item.product.id).trim() : '',
+          item.id ? String(item.id).trim() : '',
+          item.product?.ean ? String(item.product.ean).trim() : '',
+          item.product?.ean ? normalizeEANKey(item.product.ean) : '',
+          item.ean ? String(item.ean).trim() : '',
+          item.ean ? normalizeEANKey(item.ean) : '',
+          item.code ? String(item.code).trim() : '',
+          item.description ? String(item.description).trim() : '',
+          item.product?.description ? String(item.product.description).trim() : '',
+          String(item.product?.id || item.id || item.ean || item.code || item.description || '')
+        ];
+        let imgData: string | null = null;
+        for (const k of keyCandidates) {
+          const candidate = k ? thumbnails[k] : '';
+          if (candidate && candidate.startsWith('data:image/')) {
+            imgData = candidate;
+            break;
+          }
+        }
+        if (!imgData) {
+          imgData = createCanvasFallbackImage(
+            item.description || item.product?.description || 'PRODUTO',
+            item.manufacturer || item.product?.manufacturer || 'VENDAS HBN1'
+          );
+        }
+
+        if (imgData && imgData.startsWith('data:image/')) {
+          try {
+            const cleanBase64 = imgData.replace(/^data:image\/\w+;base64,/, '');
+            const ext = imgData.startsWith('data:image/png') ? 'png' : 'jpeg';
+            const imageId = workbook.addImage({
+              base64: cleanBase64,
+              extension: ext as any,
+            });
+            worksheet.addImage(imageId, {
+              tl: { col: 0.1, row: row.number - 1 + 0.1 },
+              br: { col: 0.9, row: row.number - 0.1 },
+              editAs: 'oneCell',
+            } as any);
+          } catch (e) {
+            console.error('Error adding image to Excel row:', e);
+          }
         }
       });
 
@@ -3257,7 +3312,9 @@ export default function ImportPanel() {
                 item.product?.id ? String(item.product.id).trim() : '',
                 item.id ? String(item.id).trim() : '',
                 item.product?.ean ? String(item.product.ean).trim() : '',
+                item.product?.ean ? normalizeEANKey(item.product.ean) : '',
                 item.ean ? String(item.ean).trim() : '',
+                item.ean ? normalizeEANKey(item.ean) : '',
                 item.code ? String(item.code).trim() : '',
                 item.description ? String(item.description).trim() : '',
                 item.product?.description ? String(item.product.description).trim() : '',
@@ -3265,13 +3322,20 @@ export default function ImportPanel() {
               ];
               let imgData: string | null = null;
               for (const k of keyCandidates) {
-                if (k && thumbnails[k]) {
-                  imgData = thumbnails[k];
+                const candidate = k ? thumbnails[k] : '';
+                if (candidate && candidate.startsWith('data:image/')) {
+                  imgData = candidate;
                   break;
                 }
               }
+              if (!imgData) {
+                imgData = createCanvasFallbackImage(
+                  item.description || item.product?.description || 'PRODUTO',
+                  item.manufacturer || item.product?.manufacturer || 'VENDAS HBN1'
+                );
+              }
 
-              if (imgData) {
+              if (imgData && imgData.startsWith('data:image/')) {
                 try {
                   doc.setFillColor(255, 255, 255);
                   doc.setDrawColor(226, 232, 240);
@@ -3494,13 +3558,40 @@ export default function ImportPanel() {
             }
           });
 
-          const key = String(item.product?.id || item.ean || item.code || item.description || '');
-          const imgData = thumbnails[key];
-          if (imgData) {
+          const keyCandidates = [
+            item.product?.id ? String(item.product.id).trim() : '',
+            item.id ? String(item.id).trim() : '',
+            item.product?.ean ? String(item.product.ean).trim() : '',
+            item.product?.ean ? normalizeEANKey(item.product.ean) : '',
+            item.ean ? String(item.ean).trim() : '',
+            item.ean ? normalizeEANKey(item.ean) : '',
+            item.code ? String(item.code).trim() : '',
+            item.description ? String(item.description).trim() : '',
+            item.product?.description ? String(item.product.description).trim() : '',
+            String(item.product?.id || item.id || item.ean || item.code || item.description || '')
+          ];
+          let imgData: string | null = null;
+          for (const k of keyCandidates) {
+            const candidate = k ? thumbnails[k] : '';
+            if (candidate && candidate.startsWith('data:image/')) {
+              imgData = candidate;
+              break;
+            }
+          }
+          if (!imgData) {
+            imgData = createCanvasFallbackImage(
+              item.description || item.product?.description || 'PRODUTO',
+              item.manufacturer || item.product?.manufacturer || 'VENDAS HBN1'
+            );
+          }
+
+          if (imgData && imgData.startsWith('data:image/')) {
             try {
+              const cleanBase64 = imgData.replace(/^data:image\/\w+;base64,/, '');
+              const ext = imgData.startsWith('data:image/png') ? 'png' : 'jpeg';
               const imageId = workbook.addImage({
-                base64: imgData,
-                extension: 'jpeg',
+                base64: cleanBase64,
+                extension: ext as any,
               });
               worksheet.addImage(imageId, {
                 tl: { col: 0.1, row: row.number - 1 + 0.1 },

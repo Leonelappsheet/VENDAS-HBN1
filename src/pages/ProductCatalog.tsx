@@ -3033,16 +3033,17 @@ export default function ProductCatalog() {
                 ];
                 let imgData: string | null = null;
                 for (const k of keyCandidates) {
-                  if (k && thumbnails[k]) {
-                    imgData = thumbnails[k];
+                  const candidate = k ? thumbnails[k] : '';
+                  if (candidate && candidate.startsWith('data:image/')) {
+                    imgData = candidate;
                     break;
                   }
                 }
-                if (!imgData && (item.description || item.manufacturer)) {
+                if (!imgData) {
                   imgData = createCanvasFallbackImage(item.description || 'PRODUTO', item.manufacturer || 'VENDAS HBN1');
                 }
 
-                if (imgData) {
+                if (imgData && imgData.startsWith('data:image/')) {
                   try {
                     doc.setFillColor(255, 255, 255);
                     doc.setDrawColor(226, 232, 240);
@@ -3184,10 +3185,15 @@ export default function ProductCatalog() {
       const imgX = x + 2;
       const imgY = y + (h - imgH) / 2; // Vertically center the image within the card
 
-      const cachedImg = imagesCache[p.id];
-      if (cachedImg) {
+      const cachedImg =
+        imagesCache[p.id] ||
+        (p.ean ? imagesCache[String(p.ean).trim()] : undefined) ||
+        (p.ean ? imagesCache[normalizeEANKey(p.ean)] : undefined) ||
+        createCanvasFallbackImage(p.description || 'PRODUTO', p.manufacturer || 'VENDAS HBN1');
+      if (cachedImg && cachedImg.startsWith('data:image/')) {
         try {
-          doc.addImage(cachedImg, 'JPEG', imgX, imgY, imgW, imgH, undefined, 'FAST');
+          const imgFormat = cachedImg.startsWith('data:image/png') ? 'PNG' : 'JPEG';
+          doc.addImage(cachedImg, imgFormat, imgX, imgY, imgW, imgH, undefined, 'FAST');
         } catch (e) {
           doc.setFontSize(5);
           doc.setTextColor(180, 180, 180);
@@ -3349,8 +3355,14 @@ export default function ProductCatalog() {
   const generateOrderExcel = async (order: any, items: OrderItem[]) => {
     toast.loading('Gerando Excel do pedido...', { id: 'excel-export' });
     try {
-      const enrichedItems = items.map(item => enrichOrderItem(item, products));
-      const thumbnails = await preloadProductThumbnails(enrichedItems, products);
+      let currentProducts = products;
+      if (!currentProducts || currentProducts.length === 0) {
+        try {
+          currentProducts = await dataService.getAllProducts();
+        } catch (_) {}
+      }
+      const enrichedItems = items.map(item => enrichOrderItem(item, currentProducts));
+      const thumbnails = await preloadProductThumbnails(enrichedItems, currentProducts);
       const workbook = new ExcelJS.Workbook();
       const worksheet = workbook.addWorksheet('Pedido');
 
@@ -3532,16 +3544,17 @@ export default function ProductCatalog() {
           ];
           let imgData: string | null = null;
           for (const k of keyCandidates) {
-            if (k && thumbnails[k]) {
-              imgData = thumbnails[k];
+            const candidate = k ? thumbnails[k] : '';
+            if (candidate && candidate.startsWith('data:image/')) {
+              imgData = candidate;
               break;
             }
           }
-          if (!imgData && (item.description || item.manufacturer)) {
+          if (!imgData) {
             imgData = createCanvasFallbackImage(item.description || 'PRODUTO', item.manufacturer || 'VENDAS HBN1');
           }
 
-          if (imgData) {
+          if (imgData && imgData.startsWith('data:image/')) {
             try {
               const cleanBase64 = imgData.replace(/^data:image\/\w+;base64,/, '');
               const ext = imgData.startsWith('data:image/png') ? 'png' : 'jpeg';

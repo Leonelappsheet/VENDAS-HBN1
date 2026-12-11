@@ -196,8 +196,31 @@ export const sanitizeImageUrl = (rawUrl?: string | null): string => {
   return url;
 };
 
-// Global in-memory cache to avoid re-downloading or re-converting image URLs
+// Global in-memory cache and in-flight dedup map to avoid duplicate image downloads
 const imageCache = new Map<string, string | null>();
+const inFlightRequests = new Map<string, Promise<string | null>>();
+let relativeProxyUnavailable = false;
+
+const getConfiguredApiBase = (): string => {
+  try {
+    const custom = typeof localStorage !== 'undefined' ? localStorage.getItem('CUSTOM_API_URL') : '';
+    if (custom && custom.trim()) return custom.trim().replace(/\/$/, '');
+  } catch {}
+  try {
+    const envUrl = ((typeof import.meta !== 'undefined' && (import.meta as any)?.env?.VITE_API_URL) || '').trim();
+    if (envUrl) return envUrl.replace(/\/$/, '');
+  } catch {}
+  return '';
+};
+
+const isUsableRasterDataUrl = (val?: string | null): val is string => {
+  if (!val || typeof val !== 'string') return false;
+  return (
+    val.startsWith('data:image/jpeg;base64,') ||
+    val.startsWith('data:image/jpg;base64,') ||
+    val.startsWith('data:image/png;base64,')
+  );
+};
 
 /**
  * Loads an image URL and converts it to a clean, square base64 JPEG string.
@@ -226,149 +249,197 @@ export const getBase64Image = async (
     return imageCache.get(cacheKey) || null;
   }
 
-  // If it's an SVG data URL, rasterize to JPEG canvas so jsPDF/Excel can draw it
-  if (url && url.startsWith('data:image/svg')) {
-    const svgResult: string | null = await new Promise((resolve) => {
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const canvas = document.createElement('canvas');
-          canvas.width = targetWidth;
-          canvas.height = targetHeight;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.fillStyle = '#FFFFFF';
-            ctx.fillRect(0, 0, targetWidth, targetHeight);
-            ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-            resolve(canvas.toDataURL('image/jpeg', 0.85));
+  const existingInFlight = inFlightRequests.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const task = (async (): Promise<string | null> => {
+    const drawToCanvas = (img: HTMLImageElement): string | null => {
+      try {
+        if (!img.width || !img.height) return null;
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        canvas.width = targetWidth;
+        canvas.height = targetHeight;
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, targetWidth, targetHeight);
+
+        const scale = Math.min(targetWidth / img.width, targetHeight / img.height);
+        const w = img.width * scale;
+        const h = img.height * scale;
+        const x = (targetWidth - w) / 2;
+        const y = (targetHeight - h) / 2;
+        ctx.drawImage(img, x, y, w, h);
+
+        return canvas.toDataURL('image/jpeg', 0.85);
+      } catch {
+        return null;
+      }
+    };
+
+    const rasterizeDataUrl = (dataUrl: string): Promise<string | null> => {
+      return new Promise((resolve) => {
+        if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+          resolve(null);
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          const scaled = drawToCanvas(img);
+          if (scaled) {
+            resolve(scaled);
+          } else if (isUsableRasterDataUrl(dataUrl)) {
+            resolve(dataUrl);
           } else {
             resolve(null);
           }
-        } catch {
-          resolve(null);
-        }
-      };
-      img.onerror = () => resolve(null);
-      img.src = url;
-    });
-
-    if (svgResult) {
-      imageCache.set(cacheKey, svgResult);
-      return svgResult;
-    }
-  }
-
-  // 0ms instant return if it's already a JPEG/PNG Data URL
-  if (url && url.startsWith('data:image/')) {
-    imageCache.set(cacheKey, url);
-    return url;
-  }
-
-  const drawToCanvas = (img: HTMLImageElement): string | null => {
-    try {
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      canvas.width = targetWidth;
-      canvas.height = targetHeight;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, targetWidth, targetHeight);
-
-      const scale = Math.min(targetWidth / (img.width || targetWidth), targetHeight / (img.height || targetHeight));
-      const w = (img.width || targetWidth) * scale;
-      const h = (img.height || targetHeight) * scale;
-      const x = (targetWidth - w) / 2;
-      const y = (targetHeight - h) / 2;
-      ctx.drawImage(img, x, y, w, h);
-
-      return canvas.toDataURL('image/jpeg', 0.85);
-    } catch {
-      return null;
-    }
-  };
-
-  // Method 1: Fetch via local /api/proxy-image (bypasses CORS, referrer, hotlinks, and handles catalog fallbacks)
-  const tryProxyFetch = async (): Promise<string | null> => {
-    try {
-      const params = new URLSearchParams();
-      if (url) params.set('url', url);
-      if (cleanEan) params.set('ean', cleanEan);
-      if (desc) params.set('desc', desc);
-      if (mfg) params.set('mfg', mfg);
-
-      const response = await fetch(`/api/proxy-image?${params.toString()}`);
-      if (!response.ok) return null;
-
-      const blob = await response.blob();
-      if (!blob || blob.size < 50) return null;
-
-      return new Promise((resolve) => {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const dataUrl = reader.result as string;
-          if (!dataUrl) return resolve(null);
-          const img = new Image();
-          img.onload = () => {
-            const scaled = drawToCanvas(img);
-            resolve(scaled || dataUrl);
-          };
-          img.onerror = () => resolve(dataUrl);
-          img.src = dataUrl;
         };
-        reader.onerror = () => resolve(null);
-        reader.readAsDataURL(blob);
+        img.onerror = () => {
+          // NEVER return corrupted/HTML/unreadable data URLs
+          resolve(null);
+        };
+        img.src = dataUrl;
       });
-    } catch {
+    };
+
+    // If it's already a data:image/ URL, rasterize SVG/WebP to JPEG or pass through JPEG/PNG
+    if (url && url.startsWith('data:image/')) {
+      const normalized = await rasterizeDataUrl(url);
+      if (normalized) {
+        imageCache.set(cacheKey, normalized);
+        return normalized;
+      }
+      if (isUsableRasterDataUrl(url)) {
+        imageCache.set(cacheKey, url);
+        return url;
+      }
       return null;
     }
-  };
 
-  // Method 2: Direct browser Image with crossOrigin="anonymous"
-  const tryDirectLoad = async (targetUrl: string): Promise<string | null> => {
-    return new Promise((resolve) => {
-      const img = new Image();
-      img.crossOrigin = 'anonymous';
+    // Method 1: Fetch via /api/proxy-image (Express backend, Netlify Function, or Cloudflare Worker/Pages Function)
+    const tryProxyFetch = async (): Promise<string | null> => {
+      const apiBase = getConfiguredApiBase();
+      if (!apiBase && relativeProxyUnavailable) {
+        return null;
+      }
 
-      const timeoutId = setTimeout(() => {
-        img.src = '';
-        resolve(null);
-      }, 2500);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5000);
+      try {
+        const params = new URLSearchParams();
+        if (url) params.set('url', url);
+        if (cleanEan) params.set('ean', cleanEan);
+        if (desc) params.set('desc', desc);
+        if (mfg) params.set('mfg', mfg);
+        params.set('strict', '1');
 
-      img.onload = () => {
-        clearTimeout(timeoutId);
-        const result = drawToCanvas(img);
-        resolve(result);
-      };
+        const response = await fetch(`${apiBase}/api/proxy-image?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!response.ok) return null;
 
-      img.onerror = () => {
-        clearTimeout(timeoutId);
-        resolve(null);
-      };
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        // Critical: SPA hosts without backend/worker (e.g. static Cloudflare) return 200 OK with text/html (index.html).
+        if (contentType.includes('text/html') || contentType.includes('application/json') || (contentType && !contentType.startsWith('image/'))) {
+          if (!apiBase && contentType.includes('text/html')) {
+            relativeProxyUnavailable = true;
+          }
+          return null;
+        }
 
-      img.src = targetUrl;
-    });
-  };
+        const blob = await response.blob();
+        const blobType = (blob.type || '').toLowerCase();
+        if (!blob || blob.size < 50 || (blobType && !blobType.startsWith('image/'))) {
+          if (!apiBase && blobType.includes('text/html')) {
+            relativeProxyUnavailable = true;
+          }
+          return null;
+        }
 
-  // Execution Flow:
-  // 1. First priority: Server proxy (bypasses CORS, provides reliable headers, searches catalog)
-  let result = await tryProxyFetch();
+        return await new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onloadend = async () => {
+            const dataUrl = reader.result as string;
+            if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+              resolve(null);
+              return;
+            }
+            const normalized = await rasterizeDataUrl(dataUrl);
+            resolve(normalized);
+          };
+          reader.onerror = () => resolve(null);
+          reader.readAsDataURL(blob);
+        });
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
 
-  // 2. Direct browser load if proxy didn't resolve
-  if (!result && url) {
-    result = await tryDirectLoad(url);
+    // Method 2: Direct browser Image with crossOrigin="anonymous"
+    const tryDirectLoad = async (targetUrl: string, timeoutMs = 3000): Promise<string | null> => {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+
+        const timeoutId = setTimeout(() => {
+          img.src = '';
+          resolve(null);
+        }, timeoutMs);
+
+        img.onload = () => {
+          clearTimeout(timeoutId);
+          const result = drawToCanvas(img);
+          resolve(result);
+        };
+
+        img.onerror = () => {
+          clearTimeout(timeoutId);
+          resolve(null);
+        };
+
+        img.src = targetUrl;
+      });
+    };
+
+    // Execution Flow:
+    // 1. Server / Edge Proxy (bypasses CORS, provides reliable headers, searches catalog)
+    let result = await tryProxyFetch();
+
+    // 2. Direct browser load if proxy didn't resolve (works for Google lh3, Wikimedia, CORS-enabled CDNs)
+    if (!result && url) {
+      result = await tryDirectLoad(url, 2800);
+    }
+
+    // 3. Weserv CORS image proxy fallback (works directly from any browser/Cloudflare/static host)
+    if (!result && url && !url.includes('weserv.nl') && !url.includes('wsrv.nl')) {
+      const weservUrl = `https://images.weserv.nl/?url=${encodeURIComponent(url)}&output=jpg&q=85&fit=contain&w=${targetWidth}&h=${targetHeight}&bg=white`;
+      result = await tryDirectLoad(weservUrl, 3800);
+    }
+
+    // 4. Secondary wsrv.nl mirror if images.weserv.nl failed or timed out
+    if (!result && url && !url.includes('weserv.nl') && !url.includes('wsrv.nl')) {
+      const wsrvUrl = `https://wsrv.nl/?url=${encodeURIComponent(url)}&output=jpg&q=85&fit=contain&w=${targetWidth}&h=${targetHeight}&bg=white`;
+      result = await tryDirectLoad(wsrvUrl, 3800);
+    }
+
+    if (result && isUsableRasterDataUrl(result)) {
+      imageCache.set(cacheKey, result);
+      return result;
+    }
+
+    return null;
+  })();
+
+  inFlightRequests.set(cacheKey, task);
+  try {
+    return await task;
+  } finally {
+    inFlightRequests.delete(cacheKey);
   }
-
-  // 3. Weserv fallback if external
-  if (!result && url && !url.includes('images.weserv.nl')) {
-    const weservUrl = `https://images.weserv.nl/?url=${encodeURIComponent(url)}&output=jpg&q=80&fit=contain&w=${targetWidth}&h=${targetHeight}&bg=white`;
-    result = await tryDirectLoad(weservUrl);
-  }
-
-  // Cache the result
-  if (result) {
-    imageCache.set(cacheKey, result);
-  }
-  return result;
 };
 
 /**
@@ -402,6 +473,7 @@ export const preloadProductThumbnails = async (
   const fetchTasks: {
     item: any;
     photoUrl: string;
+    altPhotoUrl: string;
     cleanEan?: string;
     manufacturer: string;
     description: string;
@@ -416,7 +488,10 @@ export const preloadProductThumbnails = async (
       (normEan ? productLookupByEan.get(normEan) : null);
 
     // Look for photo in item or linked product
-    let photoUrl = item.photo || item.imageUrl || item.image || item.product?.photo || matched?.photo || '';
+    const itemPhoto = item.photo || item.imageUrl || item.image || item.product?.photo || '';
+    const catalogPhoto = matched?.photo || '';
+    let photoUrl = itemPhoto || catalogPhoto || '';
+    const altPhotoUrl = catalogPhoto && catalogPhoto !== itemPhoto ? catalogPhoto : '';
 
     const rawEan = item.ean || item.product?.ean || matched?.ean;
     const cleanEan = rawEan ? String(rawEan).replace(/\D/g, '') : '';
@@ -429,28 +504,33 @@ export const preloadProductThumbnails = async (
         photoUrl = `https://cdn-cosmos.bluesoft.com.br/products/${cleanEan}`;
       } else {
         const brandLogo = getManufacturerLogo(manufacturer || description);
-        if (brandLogo) {
-          photoUrl = brandLogo;
-        } else {
-          photoUrl = '';
-        }
+        photoUrl = brandLogo || '';
       }
     }
 
-    fetchTasks.push({ item, photoUrl, cleanEan, manufacturer, description, matchedProduct: matched });
+    fetchTasks.push({ item, photoUrl, altPhotoUrl, cleanEan, manufacturer, description, matchedProduct: matched });
   });
 
-  // Fetch in large parallel batches of 30 for high throughput
-  const batchSize = 30;
+  // Fetch in parallel batches of 24 for balanced speed without overloading external proxies
+  const batchSize = 24;
   for (let i = 0; i < fetchTasks.length; i += batchSize) {
     const batch = fetchTasks.slice(i, i + batchSize);
     await Promise.all(
-      batch.map(async ({ item, photoUrl, cleanEan, manufacturer, description, matchedProduct }) => {
+      batch.map(async ({ item, photoUrl, altPhotoUrl, cleanEan, manufacturer, description, matchedProduct }) => {
         let base64 = await getBase64Image(photoUrl, 150, 150, {
           ean: cleanEan,
           description,
           manufacturer
         });
+
+        // Fallback 0: Try catalog matched photo if item had a stale URL
+        if (!base64 && altPhotoUrl) {
+          base64 = await getBase64Image(altPhotoUrl, 150, 150, {
+            ean: cleanEan,
+            description,
+            manufacturer
+          });
+        }
 
         // Fallback 1: Try Cosmos CDN if primary URL failed
         if (!base64 && cleanEan && cleanEan.length >= 7) {
@@ -480,21 +560,28 @@ export const preloadProductThumbnails = async (
         }
 
         if (base64) {
+          const normItemEan = normalizeEANKey(item.ean);
+          const normProdEan = normalizeEANKey(item.product?.ean);
+          const normMatchedEan = normalizeEANKey(matchedProduct?.ean);
+
           // Store under all potential keys so any lookup method finds it
           const keys = [
             item.product?.id,
             item.id,
-            String(item.id),
+            String(item.id || '').trim(),
             item.ean,
-            String(item.ean),
+            String(item.ean || '').trim(),
+            normItemEan,
             item.product?.ean,
+            normProdEan,
             item.code,
             item.description,
             item.product?.description,
             matchedProduct?.id,
-            String(matchedProduct?.id),
+            String(matchedProduct?.id || '').trim(),
             matchedProduct?.ean,
-            String(matchedProduct?.ean),
+            String(matchedProduct?.ean || '').trim(),
+            normMatchedEan,
             matchedProduct?.description
           ];
           keys.forEach((k) => {
@@ -509,4 +596,3 @@ export const preloadProductThumbnails = async (
 
   return imagesMap;
 };
-
