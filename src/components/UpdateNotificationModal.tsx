@@ -12,7 +12,26 @@ const RUNNING_BUILD_TIME = (typeof __APP_BUILD_TIME__ !== 'undefined' && Number(
 
 const RUNNING_VERSION = (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__)
   ? __APP_VERSION__
-  : '2.5.15';
+  : '2.5.16';
+
+function compareSemver(a?: string | null, b?: string | null): number {
+  const clean = (v?: string | null) =>
+    String(v || '')
+      .trim()
+      .replace(/^v/i, '')
+      .split('.')
+      .map((n) => parseInt(n.replace(/\D/g, ''), 10) || 0);
+  const pa = clean(a);
+  const pb = clean(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] || 0;
+    const vb = pb[i] || 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
 
 export default function UpdateNotificationModal() {
   const [hasUpdate, setHasUpdate] = useState(false);
@@ -22,14 +41,22 @@ export default function UpdateNotificationModal() {
   const [latestVersion, setLatestVersion] = useState<string>(RUNNING_VERSION);
   const [latestSource, setLatestSource] = useState<'http' | 'firestore' | 'event'>('http');
   const isCheckingRef = useRef(false);
+  const latestBroadcastTimeRef = useRef<number>(0);
+  const activeSourceRef = useRef<'http' | 'firestore' | 'event'>('http');
 
-  // Sync running HTTP build time with localStorage cleanly (never fall back to Date.now())
+  // Sync running HTTP build time with localStorage cleanly and strip temporary _v reload param
   useEffect(() => {
     try {
+      const currentUrl = new URL(window.location.href);
+      if (currentUrl.searchParams.has('_v')) {
+        currentUrl.searchParams.delete('_v');
+        window.history.replaceState({}, '', currentUrl.toString());
+      }
+
       if (RUNNING_BUILD_TIME > 0) {
         const stored = localStorage.getItem('hbn1_applied_build_time');
         const storedTime = stored ? Number(stored) : 0;
-        if (!storedTime || storedTime < RUNNING_BUILD_TIME || storedTime > Date.now() + 60000) {
+        if (!storedTime || storedTime < RUNNING_BUILD_TIME) {
           localStorage.setItem('hbn1_applied_build_time', String(RUNNING_BUILD_TIME));
         }
         localStorage.setItem('hbn1_applied_version', RUNNING_VERSION);
@@ -37,61 +64,98 @@ export default function UpdateNotificationModal() {
     } catch (_) {}
   }, []);
 
-  // Evaluate HTTP builds vs Firestore broadcast events independently so a broadcast Date.now()
-  // never suppresses a future HTTP deployment on mobile or tablet.
+  // Evaluate HTTP builds vs Firestore broadcast events independently
   const evaluateVersion = (
     serverTime: number,
     versionStr?: string,
     source: 'http' | 'firestore' | 'event' = 'http'
   ) => {
-    if (!serverTime || isNaN(serverTime) || serverTime <= 0) return;
+    const cleanVersion = versionStr ? String(versionStr).trim() : '';
+
+    if (source === 'event') {
+      const eventTime = serverTime > 0 ? serverTime : Date.now();
+      setLatestBuildTime(eventTime);
+      setLatestSource('event');
+      activeSourceRef.current = 'event';
+      if (cleanVersion) setLatestVersion(cleanVersion);
+      setHasUpdate(true);
+      setIsMinimized(false);
+      return;
+    }
+
+    let ackedAppliedTime = 0;
+    let ackedBroadcastTime = 0;
+    let ackedVersion = '';
+    let silencedKey = '';
+    let dismissedKey = '';
+    try {
+      ackedAppliedTime = Number(localStorage.getItem('hbn1_applied_build_time') || 0) || 0;
+      ackedBroadcastTime = Number(localStorage.getItem('hbn1_acked_broadcast_time') || 0) || 0;
+      ackedVersion = localStorage.getItem('hbn1_applied_version') || '';
+      silencedKey = sessionStorage.getItem('hbn1_silenced_build_time') || '';
+      dismissedKey = sessionStorage.getItem('hbn1_dismissed_build_time') || '';
+    } catch (_) {}
 
     if (source === 'http') {
-      const isDifferentVersion = Boolean(versionStr && versionStr !== RUNNING_VERSION);
-      const isNewerHttpBuild = RUNNING_BUILD_TIME > 0 && serverTime > (RUNNING_BUILD_TIME + 3000);
+      const baselineHttpTime = Math.max(RUNNING_BUILD_TIME, ackedAppliedTime);
+      const isServerVersionNewer = Boolean(cleanVersion && compareSemver(cleanVersion, RUNNING_VERSION) > 0);
+      const isAckedVersionEqualOrNewer = Boolean(cleanVersion && ackedVersion && compareSemver(ackedVersion, cleanVersion) >= 0);
 
-      if (isNewerHttpBuild || isDifferentVersion) {
-        console.log(
-          `[UpdateSystem] Nova build detectada (HTTP)! Servidor: ${serverTime} (${versionStr}), Executando: ${RUNNING_BUILD_TIME} (${RUNNING_VERSION})`
-        );
+      const isNewerTimestamp =
+        serverTime > 0 &&
+        baselineHttpTime > 0 &&
+        serverTime > baselineHttpTime + 3000;
+
+      const shouldShowForVersion =
+        isServerVersionNewer && (!isAckedVersionEqualOrNewer || serverTime > ackedAppliedTime + 3000);
+
+      const isSameVersionNewBuild =
+        (!cleanVersion || compareSemver(cleanVersion, RUNNING_VERSION) === 0) && isNewerTimestamp;
+
+      if (shouldShowForVersion || isSameVersionNewBuild) {
+        const triggerKey = `${cleanVersion || RUNNING_VERSION}_${serverTime}`;
+        if (silencedKey === triggerKey || silencedKey === String(serverTime)) {
+          return;
+        }
         setLatestBuildTime(serverTime);
         setLatestSource('http');
-        if (versionStr) setLatestVersion(versionStr);
+        activeSourceRef.current = 'http';
+        if (cleanVersion) setLatestVersion(cleanVersion);
         setHasUpdate(true);
-
-        const dismissedBuildTime = sessionStorage.getItem('hbn1_dismissed_build_time');
-        setIsMinimized(dismissedBuildTime === String(serverTime));
-      } else {
+        setIsMinimized(dismissedKey === String(serverTime) || dismissedKey === triggerKey);
+      } else if (activeSourceRef.current === 'http') {
         setHasUpdate(false);
       }
       return;
     }
 
-    // Firestore broadcast or manual event
-    let ackedBroadcastTime = RUNNING_BUILD_TIME;
-    try {
-      const ackStr = localStorage.getItem('hbn1_acked_broadcast_time');
-      if (ackStr) {
-        ackedBroadcastTime = Math.max(ackedBroadcastTime, Number(ackStr));
+    // Firestore broadcast: never trigger for versions strictly older than running bundle,
+    // and never trigger if timestamp is already covered by current build or previous ack.
+    if (!serverTime || isNaN(serverTime) || serverTime <= 0) return;
+
+    latestBroadcastTimeRef.current = Math.max(latestBroadcastTimeRef.current, serverTime);
+
+    if (cleanVersion && compareSemver(cleanVersion, RUNNING_VERSION) < 0) {
+      return;
+    }
+
+    const baselineBroadcastTime = Math.max(RUNNING_BUILD_TIME, ackedAppliedTime, ackedBroadcastTime);
+    const isNewerFsVersion =
+      Boolean(cleanVersion && compareSemver(cleanVersion, RUNNING_VERSION) > 0) &&
+      (!ackedVersion || compareSemver(cleanVersion, ackedVersion) > 0);
+    const isNewBroadcast = serverTime > baselineBroadcastTime + 3000;
+
+    if (isNewBroadcast || isNewerFsVersion) {
+      const triggerKey = `${cleanVersion || RUNNING_VERSION}_${serverTime}`;
+      if (silencedKey === triggerKey || silencedKey === String(serverTime)) {
+        return;
       }
-    } catch (_) {}
-
-    const isNewBroadcast = serverTime > (ackedBroadcastTime + 3000) && (RUNNING_BUILD_TIME === 0 || serverTime > RUNNING_BUILD_TIME);
-    const hasNewerVersion = Boolean(versionStr && versionStr !== RUNNING_VERSION);
-
-    if (isNewBroadcast || hasNewerVersion || source === 'event') {
-      console.log(`[UpdateSystem] Notificação (${source}) recebida: ${serverTime} (${versionStr})`);
       setLatestBuildTime(serverTime);
-      setLatestSource(source);
-      if (versionStr) setLatestVersion(versionStr);
+      setLatestSource('firestore');
+      activeSourceRef.current = 'firestore';
+      if (cleanVersion) setLatestVersion(cleanVersion);
       setHasUpdate(true);
-
-      const dismissedBuildTime = sessionStorage.getItem('hbn1_dismissed_build_time');
-      if (dismissedBuildTime === String(serverTime) && source !== 'event') {
-        setIsMinimized(true);
-      } else if (source !== 'event') {
-        setIsMinimized(false);
-      }
+      setIsMinimized(dismissedKey === String(serverTime) || dismissedKey === triggerKey);
     }
   };
 
@@ -107,8 +171,8 @@ export default function UpdateNotificationModal() {
       }
 
       const data = await fetchLatestServerVersion();
-      if (data && typeof data.buildTime === 'number') {
-        evaluateVersion(data.buildTime, data.version, 'http');
+      if (data && (typeof data.buildTime === 'number' || data.version)) {
+        evaluateVersion(Number(data.buildTime || 0), data.version, 'http');
       }
 
       if (alsoCheckFirestoreFromServer) {
@@ -118,7 +182,7 @@ export default function UpdateNotificationModal() {
           if (snap.exists()) {
             const fsData = snap.data();
             if (fsData?.buildTime) {
-              evaluateVersion(Number(fsData.buildTime), fsData.version || RUNNING_VERSION, 'firestore');
+              evaluateVersion(Number(fsData.buildTime), fsData.version, 'firestore');
             }
           }
         } catch (_) {}
@@ -131,11 +195,11 @@ export default function UpdateNotificationModal() {
   };
 
   useEffect(() => {
-    // 1. Initial check on mount (HTTP + Firestore server check to bypass stale IndexedDB cache on mobile/tablet)
+    // 1. Initial check on mount
     checkVersion(true);
 
-    // 2. Periodic HTTP polling every 20 seconds
-    const interval = setInterval(() => checkVersion(false), 20000);
+    // 2. Periodic HTTP polling every 25 seconds
+    const interval = setInterval(() => checkVersion(false), 25000);
 
     // 3. Real-time Firestore listener (ignoring pure metadata-only snapshots)
     let unsubscribeFirestore: (() => void) | null = null;
@@ -147,7 +211,7 @@ export default function UpdateNotificationModal() {
           if (snapshot.exists() && !snapshot.metadata.fromCache) {
             const firestoreData = snapshot.data();
             if (firestoreData?.buildTime) {
-              evaluateVersion(Number(firestoreData.buildTime), firestoreData.version || RUNNING_VERSION, 'firestore');
+              evaluateVersion(Number(firestoreData.buildTime), firestoreData.version, 'firestore');
             }
           }
         },
@@ -163,7 +227,6 @@ export default function UpdateNotificationModal() {
     const handleTrigger = (e: any) => {
       if (e.detail?.buildTime) {
         evaluateVersion(Number(e.detail.buildTime), e.detail.version, 'event');
-        setIsMinimized(false);
       } else if (e.detail?.type === 'sw-update') {
         checkVersion(false);
       }
@@ -201,11 +264,13 @@ export default function UpdateNotificationModal() {
 
   const handleApplyUpdate = async () => {
     setIsUpdating(true);
+    setHasUpdate(false);
     try {
       await applyHardAppUpdate({
         targetBuildTime: latestBuildTime > 0 ? latestBuildTime : undefined,
         targetVersion: latestVersion || undefined,
-        source: latestSource
+        source: latestSource,
+        broadcastBuildTime: latestBroadcastTimeRef.current > 0 ? latestBroadcastTimeRef.current : undefined,
       });
     } catch (e) {
       console.error('[UpdateSystem] Erro ao aplicar atualização:', e);
@@ -214,32 +279,57 @@ export default function UpdateNotificationModal() {
   };
 
   const handleDismiss = () => {
-    sessionStorage.setItem('hbn1_dismissed_build_time', String(latestBuildTime || Date.now()));
+    try {
+      sessionStorage.setItem('hbn1_dismissed_build_time', String(latestBuildTime || Date.now()));
+    } catch (_) {}
     setIsMinimized(true);
+  };
+
+  const handleSilenceSession = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      const key = `${latestVersion || RUNNING_VERSION}_${latestBuildTime || 0}`;
+      sessionStorage.setItem('hbn1_silenced_build_time', key);
+      if (latestBuildTime > 0) {
+        sessionStorage.setItem('hbn1_dismissed_build_time', String(latestBuildTime));
+      }
+    } catch (_) {}
+    setHasUpdate(false);
   };
 
   if (!hasUpdate) return null;
 
   return (
     <AnimatePresence>
-      {/* Minimized floating button if user dismissed the modal */}
+      {/* Minimized floating button positioned on bottom-left so it never covers the bottom-right floating cart button */}
       {isMinimized && (
         <motion.div
           initial={{ y: 50, opacity: 0, scale: 0.9 }}
           animate={{ y: 0, opacity: 1, scale: 1 }}
           exit={{ y: 50, opacity: 0, scale: 0.9 }}
-          className="fixed bottom-6 right-6 z-[99999]"
+          className="fixed bottom-6 left-4 sm:left-6 z-[99999] flex items-center gap-1.5"
         >
           <button
+            type="button"
             onClick={() => setIsMinimized(false)}
-            className="flex items-center gap-2.5 px-4 py-3 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 text-white rounded-full shadow-2xl shadow-orange-950/40 border border-orange-400/50 text-xs font-black uppercase tracking-wider cursor-pointer active:scale-95 transition-all group"
+            className="flex items-center gap-2 px-3.5 py-2.5 bg-gradient-to-r from-orange-600 to-amber-600 hover:from-orange-500 hover:to-amber-500 text-white rounded-full shadow-2xl shadow-orange-950/40 border border-orange-400/50 text-[11px] font-black uppercase tracking-wider cursor-pointer active:scale-95 transition-all group"
           >
-            <span className="relative flex h-2.5 w-2.5">
+            <span className="relative flex h-2 w-2">
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-white"></span>
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-white"></span>
             </span>
-            <RefreshCw size={15} className="group-hover:rotate-180 transition-transform duration-500" />
-            <span>Atualização Pronta</span>
+            <RefreshCw size={14} className="group-hover:rotate-180 transition-transform duration-500" />
+            <span className="sm:hidden">Atualizar</span>
+            <span className="hidden sm:inline">Atualização Pronta</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleSilenceSession}
+            title="Ocultar aviso nesta sessão"
+            aria-label="Ocultar aviso"
+            className="w-7 h-7 rounded-full bg-slate-900/85 hover:bg-slate-800 text-white/90 hover:text-white flex items-center justify-center shadow-lg border border-white/15 cursor-pointer transition-colors"
+          >
+            <X size={13} />
           </button>
         </motion.div>
       )}

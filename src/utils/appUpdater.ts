@@ -53,6 +53,7 @@ export async function applyHardAppUpdate(options?: {
   targetBuildTime?: number;
   targetVersion?: string;
   source?: 'http' | 'firestore' | 'event';
+  broadcastBuildTime?: number;
 }): Promise<void> {
   try {
     let serverBuildTime = 0;
@@ -62,18 +63,19 @@ export async function applyHardAppUpdate(options?: {
     if (serverData?.buildTime) serverBuildTime = Number(serverData.buildTime);
     if (serverData?.version) serverVersion = String(serverData.version);
 
-    // Record HTTP buildTime separately from Firestore broadcast timestamps so a manual broadcast
-    // never suppresses future real server builds on mobile/tablet browsers.
-    if (serverBuildTime > 0) {
-      localStorage.setItem('hbn1_applied_build_time', String(serverBuildTime));
-    } else if (options?.source === 'http' && options?.targetBuildTime) {
-      localStorage.setItem('hbn1_applied_build_time', String(options.targetBuildTime));
+    const prevApplied = Number(localStorage.getItem('hbn1_applied_build_time') || 0);
+    const prevAckedBroadcast = Number(localStorage.getItem('hbn1_acked_broadcast_time') || 0);
+    const targetTime = Number(options?.targetBuildTime || 0);
+    const broadcastTime = Number(options?.broadcastBuildTime || 0);
+
+    const highestBuildTime = Math.max(prevApplied, serverBuildTime, targetTime);
+    if (highestBuildTime > 0) {
+      localStorage.setItem('hbn1_applied_build_time', String(highestBuildTime));
     }
 
-    if (options?.source === 'firestore' && options?.targetBuildTime) {
-      localStorage.setItem('hbn1_acked_broadcast_time', String(options.targetBuildTime));
-    } else if (options?.targetBuildTime && !serverBuildTime) {
-      localStorage.setItem('hbn1_acked_broadcast_time', String(options.targetBuildTime));
+    const highestBroadcastTime = Math.max(prevAckedBroadcast, broadcastTime, targetTime, serverBuildTime);
+    if (highestBroadcastTime > 0) {
+      localStorage.setItem('hbn1_acked_broadcast_time', String(highestBroadcastTime));
     }
 
     const effectiveVersion = serverVersion || options?.targetVersion || '';
@@ -81,6 +83,7 @@ export async function applyHardAppUpdate(options?: {
       localStorage.setItem('hbn1_applied_version', effectiveVersion);
     }
     sessionStorage.removeItem('hbn1_dismissed_build_time');
+    sessionStorage.removeItem('hbn1_silenced_build_time');
   } catch (_) {}
 
   // Clear local catalog/client caches (preserves carts, user session, search state)

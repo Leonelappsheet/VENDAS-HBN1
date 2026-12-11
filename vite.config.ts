@@ -15,7 +15,7 @@ export default defineConfig(({mode}) => {
     process.env.__HBN1_DEV_BUILD_TIME = String(Date.now());
   }
   const buildTimestamp = isProdBuild ? Date.now() : Number(process.env.__HBN1_DEV_BUILD_TIME);
-  const APP_VERSION = '2.5.15';
+  const APP_VERSION = '2.5.16';
 
   const versionPayload = {
     version: APP_VERSION,

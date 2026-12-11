@@ -2595,7 +2595,7 @@ function readCurrentVersionMetadata(): { version: string; buildTime: number } {
   const distPath = path.join(process.cwd(), 'dist', 'version.json');
   const pubPath = path.join(process.cwd(), 'public', 'version.json');
 
-  let version = "2.5.15";
+  let version = "2.5.16";
   let buildTime = 0;
 
   // In production, dist/version.json matches the compiled bundle; in dev, public/version.json reflects the active dev build
@@ -2615,7 +2615,7 @@ function readCurrentVersionMetadata(): { version: string; buildTime: number } {
     } catch (_) {}
   }
 
-  const effectiveBuildTime = buildTime > 0 ? (isProd ? buildTime : Math.max(buildTime, SERVER_START_TIME)) : SERVER_START_TIME;
+  const effectiveBuildTime = buildTime > 0 ? buildTime : SERVER_START_TIME;
   return { version, buildTime: effectiveBuildTime };
 }
 

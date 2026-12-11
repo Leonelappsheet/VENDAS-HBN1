@@ -17,13 +17,30 @@ export default {
     }
 
     if (url.pathname === '/api/version') {
+      try {
+        const versionReq = new Request(new URL('/version.json', request.url).toString(), {
+          method: 'GET',
+        });
+        const assetRes = await env.ASSETS.fetch(versionReq);
+        if (assetRes.ok) {
+          const text = await assetRes.text();
+          return new Response(text, {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store, no-cache, must-revalidate',
+            },
+          });
+        }
+      } catch (_) {}
+
       return new Response(
-        JSON.stringify({ version: '2.5.15', buildTime: Date.now() }),
+        JSON.stringify({ version: '2.5.16', buildTime: 0 }),
         {
           status: 200,
           headers: {
             'Content-Type': 'application/json',
-            'Cache-Control': 'no-store',
+            'Cache-Control': 'no-store, no-cache, must-revalidate',
           },
         }
       );
