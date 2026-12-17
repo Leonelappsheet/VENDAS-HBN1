@@ -2595,7 +2595,7 @@ function readCurrentVersionMetadata(): { version: string; buildTime: number } {
   const distPath = path.join(process.cwd(), 'dist', 'version.json');
   const pubPath = path.join(process.cwd(), 'public', 'version.json');
 
-  let version = "2.5.16";
+  let version = "2.5.17";
   let buildTime = 0;
 
   // In production, dist/version.json matches the compiled bundle; in dev, public/version.json reflects the active dev build

@@ -35,7 +35,7 @@ export default {
       } catch (_) {}
 
       return new Response(
-        JSON.stringify({ version: '2.5.16', buildTime: 0 }),
+        JSON.stringify({ version: '2.5.17', buildTime: 0 }),
         {
           status: 200,
           headers: {

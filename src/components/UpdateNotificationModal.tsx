@@ -12,7 +12,7 @@ const RUNNING_BUILD_TIME = (typeof __APP_BUILD_TIME__ !== 'undefined' && Number(
 
 const RUNNING_VERSION = (typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__)
   ? __APP_VERSION__
-  : '2.5.16';
+  : '2.5.17';
 
 function compareSemver(a?: string | null, b?: string | null): number {
   const clean = (v?: string | null) =>

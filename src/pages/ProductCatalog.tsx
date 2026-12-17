@@ -3351,6 +3351,233 @@ export default function ProductCatalog() {
     toast.success('Catálogo 100% exportado!', { id: 'pdf-gen' });
   };
 
+  const exportCatalogToExcel = async () => {
+    if (!filteredProducts || filteredProducts.length === 0) {
+      toast.error('Nenhum produto encontrado para exportar no catálogo.');
+      return;
+    }
+
+    toast.loading('Gerando catálogo em Excel...', { id: 'excel-catalog-gen' });
+    try {
+      const imagesCache = await preloadProductThumbnails(filteredProducts, products);
+      const workbook = new ExcelJS.Workbook();
+      const worksheet = workbook.addWorksheet('Catálogo de Produtos');
+
+      const navyColor = 'FF0F172A';
+      const orangeColor = 'FFFF6B00';
+      const whiteColor = 'FFFFFFFF';
+      const slateBg = 'FFF8FAFC';
+
+      // Title banner
+      worksheet.mergeCells('A1:K2');
+      const headerCell = worksheet.getCell('A1');
+      const titleSuffix = selectedManufacturers.length > 0
+        ? ` — ${selectedManufacturers.join(', ').toUpperCase()}`
+        : '';
+      headerCell.value = `VENDAS HBN1 — CATÁLOGO DE PRODUTOS${titleSuffix}`;
+      headerCell.font = { name: 'Calibri', size: 15, bold: true, color: { argb: whiteColor } };
+      headerCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: navyColor } };
+      headerCell.alignment = { vertical: 'middle', horizontal: 'center' };
+      worksheet.getRow(1).height = 22;
+      worksheet.getRow(2).height = 22;
+
+      // Subheader accent strip
+      worksheet.mergeCells('A3:K3');
+      const subCell = worksheet.getCell('A3');
+      const region = profile?.regional ? getRegionalLabel(profile.regional) : (sharedRegional ? getRegionalLabel(sharedRegional) : 'TERESINA - PI');
+      const sellerDisplay = shareSellerName || profile?.name || 'LEONEL';
+      const phoneDisplay = shareSellerPhone || profile?.phone || '(86) 99964-7573';
+      subCell.value = `${region} • Vendedor: ${sellerDisplay.toUpperCase()} • Tel: ${phoneDisplay} • ${profile?.email || 'leonelamorimm@gmail.com'}`;
+      subCell.font = { name: 'Calibri', size: 9, bold: true, color: { argb: whiteColor } };
+      subCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: orangeColor } };
+      subCell.alignment = { vertical: 'middle', horizontal: 'center' };
+      worksheet.getRow(3).height = 20;
+
+      // Context metadata row
+      worksheet.mergeCells('A4:K4');
+      const metaCell = worksheet.getCell('A4');
+      const clientLabel = selectedClient ? ` • Cliente: ${(selectedClient.tradeName || selectedClient.name).toUpperCase()}` : '';
+      metaCell.value = `Gerado em: ${new Date().toLocaleString('pt-BR')} • Total de produtos: ${filteredProducts.length}${clientLabel}`;
+      metaCell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: 'FF334155' } };
+      metaCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: slateBg } };
+      metaCell.alignment = { vertical: 'middle', horizontal: 'center' };
+      worksheet.getRow(4).height = 20;
+
+      worksheet.addRow([]);
+
+      // Group filtered products by manufacturer preserving current sort order
+      const groupedProducts: Record<string, Product[]> = filteredProducts.reduce((acc: Record<string, Product[]>, prod) => {
+        const mfg = (prod.manufacturer || 'GERAL').trim().toUpperCase();
+        if (!acc[mfg]) acc[mfg] = [];
+        acc[mfg].push(prod);
+        return acc;
+      }, {});
+
+      Object.entries(groupedProducts).forEach(([manufacturer, items]: [string, Product[]]) => {
+        const mHeaderRow = worksheet.addRow([`INDÚSTRIA: ${manufacturer} (${items.length} ${items.length === 1 ? 'item' : 'itens'})`]);
+        worksheet.mergeCells(`A${mHeaderRow.number}:K${mHeaderRow.number}`);
+        mHeaderRow.height = 22;
+        mHeaderRow.getCell(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: navyColor } };
+        mHeaderRow.getCell(1).font = { name: 'Calibri', bold: true, size: 10, color: { argb: whiteColor } };
+        mHeaderRow.getCell(1).alignment = { horizontal: 'left', vertical: 'middle', indent: 1 };
+
+        const tableHeader = worksheet.addRow([
+          'FOTO',
+          'CÓDIGO',
+          'EAN',
+          'DESCRIÇÃO DO PRODUTO',
+          'CATEGORIA',
+          'INDÚSTRIA',
+          'CX / EMB',
+          'PREÇO TAB.',
+          'DESC. %',
+          'PREÇO FINAL',
+          'ESTOQUE'
+        ]);
+        tableHeader.height = 24;
+        tableHeader.eachCell((cell) => {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: orangeColor } };
+          cell.font = { name: 'Calibri', bold: true, size: 9, color: { argb: whiteColor } };
+          cell.alignment = { horizontal: 'center', vertical: 'middle' };
+        });
+
+        items.forEach((p, idx) => {
+          const salePrice = Number(p.salePrice) || 0;
+          const finalPrice = Number(p.finalPrice) || salePrice;
+          const discountVal = Number(p.discount) || 0;
+          const stockQty = Number(p.stock) || 0;
+
+          const row = worksheet.addRow([
+            '',
+            p.id || '-',
+            p.ean || '-',
+            String(p.description || 'PRODUTO').toUpperCase(),
+            String(p.category || '-').toUpperCase(),
+            manufacturer,
+            p.cxEmb || '-',
+            salePrice,
+            discountVal > 0 ? discountVal / 100 : 0,
+            finalPrice,
+            stockQty
+          ]);
+          row.height = 40;
+
+          const isEven = idx % 2 === 1;
+          row.eachCell((cell, colNumber) => {
+            cell.font = { name: 'Calibri', size: 9, color: { argb: 'FF0F172A' } };
+            cell.alignment = { horizontal: 'center', vertical: 'middle' };
+            if (isEven) {
+              cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: slateBg } };
+            }
+            cell.border = {
+              bottom: { style: 'thin', color: { argb: 'FFE2E8F0' } }
+            };
+
+            if (colNumber === 4) {
+              cell.alignment = { horizontal: 'left', vertical: 'middle', wrapText: true };
+              cell.font = { name: 'Calibri', size: 9, bold: true, color: { argb: 'FF0F172A' } };
+            }
+            if (colNumber === 8 || colNumber === 10) {
+              cell.numFmt = '"R$ "#,##0.00';
+            }
+            if (colNumber === 9) {
+              cell.numFmt = '0.0%';
+              cell.font = {
+                name: 'Calibri',
+                size: 9,
+                bold: discountVal > 0,
+                color: { argb: discountVal > 0 ? 'FF16A34A' : 'FF94A3B8' }
+              };
+            }
+            if (colNumber === 10) {
+              cell.font = { name: 'Calibri', size: 9.5, bold: true, color: { argb: orangeColor } };
+            }
+            if (colNumber === 11) {
+              cell.font = {
+                name: 'Calibri',
+                size: 9,
+                bold: true,
+                color: { argb: stockQty > 0 ? 'FF16A34A' : 'FFDC2626' }
+              };
+            }
+          });
+
+          const keyCandidates = [
+            p.id ? String(p.id).trim() : '',
+            p.ean ? String(p.ean).trim() : '',
+            p.ean ? normalizeEANKey(p.ean) : '',
+            p.description ? String(p.description).trim() : '',
+            p.photo ? String(p.photo).trim() : ''
+          ];
+          let imgData: string | null = null;
+          for (const k of keyCandidates) {
+            const candidate = k ? imagesCache[k] : '';
+            if (candidate && candidate.startsWith('data:image/')) {
+              imgData = candidate;
+              break;
+            }
+          }
+          if (!imgData) {
+            imgData = createCanvasFallbackImage(p.description || 'PRODUTO', p.manufacturer || 'VENDAS HBN1');
+          }
+
+          if (imgData && imgData.startsWith('data:image/')) {
+            try {
+              const cleanBase64 = imgData.replace(/^data:image\/\w+;base64,/, '');
+              const ext = imgData.startsWith('data:image/png') ? 'png' : 'jpeg';
+              const imageId = workbook.addImage({
+                base64: cleanBase64,
+                extension: ext as any,
+              });
+              worksheet.addImage(imageId, {
+                tl: { col: 0.12, row: row.number - 1 + 0.08 },
+                br: { col: 0.88, row: row.number - 0.08 },
+                editAs: 'oneCell',
+              } as any);
+            } catch (e) {
+              console.error('Erro ao inserir imagem no catálogo Excel:', e);
+            }
+          }
+        });
+
+        worksheet.addRow([]);
+      });
+
+      worksheet.columns = [
+        { width: 11 }, // A: FOTO
+        { width: 13 }, // B: CÓDIGO
+        { width: 16 }, // C: EAN
+        { width: 42 }, // D: DESCRIÇÃO
+        { width: 20 }, // E: CATEGORIA
+        { width: 18 }, // F: INDÚSTRIA
+        { width: 12 }, // G: CX / EMB
+        { width: 14 }, // H: PREÇO TAB.
+        { width: 10 }, // I: DESC. %
+        { width: 14 }, // J: PREÇO FINAL
+        { width: 11 }, // K: ESTOQUE
+      ];
+
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const fName = selectedManufacturers.length > 0
+        ? `Catalogo_${selectedManufacturers[0].replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now()}.xlsx`
+        : `Catalogo_HBN1_${Date.now()}.xlsx`;
+      a.download = fName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.URL.revokeObjectURL(url);
+
+      toast.success('Catálogo em Excel exportado com sucesso!', { id: 'excel-catalog-gen' });
+    } catch (err: any) {
+      console.error('Erro ao exportar catálogo em Excel:', err);
+      toast.error(`Erro ao gerar Excel: ${err?.message || 'Erro desconhecido'}`, { id: 'excel-catalog-gen' });
+    }
+  };
+
 
   const generateOrderExcel = async (order: any, items: OrderItem[]) => {
     toast.loading('Gerando Excel do pedido...', { id: 'excel-export' });
@@ -4737,6 +4964,16 @@ export default function ProductCatalog() {
                   title="Baixar Catálogo em PDF"
                 >
                   <Download size={14} /> CATALOGO PDF
+                </motion.button>
+
+                <motion.button 
+                  whileHover={{ scale: 1.05 }}
+                  whileTap={{ scale: 0.95 }}
+                  onClick={exportCatalogToExcel}
+                  className="bg-white dark:bg-[#1E1E1E] border border-gray-200 dark:border-gray-800 hover:border-emerald-500/50 rounded-xl px-4 py-2.5 text-xs font-bold text-emerald-600 dark:text-emerald-400 flex items-center gap-2 transition-colors shadow-sm cursor-pointer"
+                  title="Baixar Catálogo em Excel"
+                >
+                  <FileSpreadsheet size={14} /> CATALOGO EXCEL
                 </motion.button>
 
                 <motion.button
